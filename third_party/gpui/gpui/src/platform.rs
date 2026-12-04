@@ -2029,6 +2029,7 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+    fn trim_to_budget(&self) {}
 
     #[allow(missing_docs)]
     fn accepts_half_float_images(&self) -> bool {
@@ -2124,6 +2125,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             .map(|(key, entry)| (entry.last_used, key.clone(), entry.tile))
             .collect::<Vec<_>>();
         entries.sort_by_key(|(last_used, _, _)| *last_used);
+        let mut evicted = false;
         for (_, key, tile) in entries {
             let still_present = self
                 .tiles_by_key
@@ -2133,8 +2135,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 break;
             }
             self.tiles_by_key.remove(&key);
-            self.evictions = self.evictions.wrapping_add(1);
+            evicted = true;
             self.backend.remove(tile);
+        }
+        if evicted {
+            self.evictions = self.evictions.wrapping_add(1);
         }
     }
 

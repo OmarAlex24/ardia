@@ -4940,7 +4940,7 @@ extern "C" fn step(view: *mut c_void) {
         return;
     }
 
-    if lock.keeps_drawables_parked() {
+    if lock.drawable_parking.is_occlusion_parked() && !lock.is_occlusion_visible() {
         return;
     }
 

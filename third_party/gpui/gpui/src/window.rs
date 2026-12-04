@@ -4594,6 +4594,7 @@ impl Window {
             crate::view::NEVER_DRAWN => crate::view::NEVER_DRAWN + 1,
             generation => generation,
         };
+        self.sprite_atlas.trim_to_budget();
         self.next_frame.atlas_evictions = self.sprite_atlas_eviction_generation();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
