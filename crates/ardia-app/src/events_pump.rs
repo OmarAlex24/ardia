@@ -2300,10 +2300,7 @@ impl AppCoordinator {
         self.dispatch_quietly(Action::UpdatePage {
             tab: state_tab.clone(),
             update: PageUpdate {
-                favicon: Some(
-                    url.clone()
-                        .filter(|icon| ardia_state::history::favicon_worth_keeping(icon)),
-                ),
+                favicon: Some(url.clone()),
                 ..PageUpdate::default()
             },
         });
@@ -2317,10 +2314,12 @@ impl AppCoordinator {
             return;
         }
         if let Some(bytes) = favicons::data_url_bytes(&url) {
+            self.bridge.lock().icon_urls.remove(&state_tab);
             self.set_icon_theme(&state_tab, Some(favicons::theme_for_bytes(&bytes)));
             return;
         }
         if !favicons::is_remote(&url) {
+            self.bridge.lock().icon_urls.remove(&state_tab);
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
         }

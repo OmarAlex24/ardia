@@ -84,6 +84,8 @@ impl History {
     pub fn from_entries(entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
         let mut history = History::default();
         for entry in entries {
+            let mut entry = entry;
+            entry.favicon = entry.favicon.filter(|icon| favicon_worth_keeping(icon));
             history.entries.insert(page_key(&entry.url), entry);
         }
         history.trim();
@@ -119,10 +121,8 @@ impl History {
         if !title.is_empty() {
             entry.title = title.to_owned();
         }
-        if favicon.is_some() {
-            entry.favicon = favicon
-                .filter(|icon| favicon_worth_keeping(icon))
-                .map(str::to_owned);
+        if let Some(icon) = favicon.filter(|icon| favicon_worth_keeping(icon)) {
+            entry.favicon = Some(icon.to_owned());
         }
         entry.visits = entry.visits.saturating_add(1);
         entry.last_visit = entry.last_visit.max(at);
@@ -263,6 +263,52 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(saved.favicon, None);
+    }
+
+    #[test]
+    fn valid_favicons_survive_later_missing_or_oversized_icons() {
+        let mut history = History::default();
+        let kept = "https://a.example/favicon.ico";
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_STORED_DATA_FAVICON_BYTES + 1)
+        );
+        history.record_visit("https://a.example/", "A", Some(kept), NOW);
+        history.record_visit("https://a.example/", "A", Some(&huge), NOW + 1);
+        assert_eq!(
+            history
+                .get("https://a.example/")
+                .unwrap()
+                .favicon
+                .as_deref(),
+            Some(kept)
+        );
+        history.record_visit("https://a.example/", "A", None, NOW + 2);
+        assert_eq!(
+            history
+                .get("https://a.example/")
+                .unwrap()
+                .favicon
+                .as_deref(),
+            Some(kept)
+        );
+    }
+
+    #[test]
+    fn from_entries_drops_oversized_data_favicons() {
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_STORED_DATA_FAVICON_BYTES + 1)
+        );
+        let history = History::from_entries([HistoryEntry {
+            url: "https://a.example/".into(),
+            title: "A".into(),
+            favicon: Some(huge),
+            visits: 1,
+            last_visit: NOW,
+            visit_times: vec![NOW],
+        }]);
+        assert_eq!(history.get("https://a.example/").unwrap().favicon, None);
     }
 
     #[test]

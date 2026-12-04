@@ -332,11 +332,11 @@ impl TextArena {
 
 fn has_word_prefix(text: &str, token: &str) -> bool {
     !token.is_empty()
-        && text.match_indices(token).any(|(at, part)| {
-            let before = text[..at].chars().next_back();
-            let after = text[at + part.len()..].chars().next();
-            before.is_none_or(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit())
-                && after.is_none_or(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit())
+        && text.match_indices(token).any(|(at, _)| {
+            text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit())
         })
 }
 
@@ -419,10 +419,8 @@ impl<'a> Candidate<'a> {
     }
 }
 
-const MAX_INDEXED_FAVICON_BYTES: usize = crate::history::MAX_STORED_DATA_FAVICON_BYTES;
-
 fn indexed_favicon(favicon: Option<&str>) -> Option<&str> {
-    favicon.filter(|icon| !icon.is_empty() && icon.len() <= MAX_INDEXED_FAVICON_BYTES)
+    favicon.filter(|icon| !icon.is_empty() && crate::history::favicon_worth_keeping(icon))
 }
 
 fn candidate_parts(
@@ -431,6 +429,7 @@ fn candidate_parts(
     title: &str,
     favicon: Option<&str>,
     title_lower: Option<String>,
+    key: &str,
 ) -> CandidateParts {
     let raw_shown = display_url(url);
     let shown_clipped = raw_shown.len() > MAX_INDEXED_SHOWN;
@@ -448,12 +447,11 @@ fn candidate_parts(
             &url[..end]
         })
         .filter(|origin| origin.len() > origin.find("://").map_or(0, |i| i + 3));
-    let key = page_key(url);
     CandidateParts {
         url: arena.intern(url),
         title: arena.intern(title),
         favicon: indexed_favicon(favicon).map_or_else(TextSpan::default, |icon| arena.intern(icon)),
-        key: arena.intern(&key),
+        key: arena.intern(key),
         shown: arena.intern(shown),
         shown_lower: arena.intern(&shown_lower),
         title_lower: arena.intern(&title_lower),
@@ -590,8 +588,14 @@ impl SuggestionIndex {
                 title = mark.title;
                 title_lower = format!("{mark_lower}\n{title_lower}");
             }
-            let mut parts =
-                candidate_parts(&mut arena, row.url, title, row.favicon, Some(title_lower));
+            let mut parts = candidate_parts(
+                &mut arena,
+                row.url,
+                title,
+                row.favicon,
+                Some(title_lower),
+                &key,
+            );
             parts.visits = row.visits;
             parts.last_visit = row.last_visit;
             parts.bookmarked = marked.contains_key(key.as_str());
@@ -599,12 +603,12 @@ impl SuggestionIndex {
                 pages.push(parts);
             }
         }
-        for (_, row, _) in marks {
-            let key = page_key(row.url);
+        for (key, row, _) in marks {
             if keys.lookup(&arena.text, &pages, &key).is_some() {
                 continue;
             }
-            let mut parts = candidate_parts(&mut arena, row.url, row.title, row.favicon, None);
+            let mut parts =
+                candidate_parts(&mut arena, row.url, row.title, row.favicon, None, &key);
             parts.bookmarked = true;
             if keys.insert(&arena.text, &pages, &key, pages.len()) {
                 pages.push(parts);
@@ -1034,7 +1038,14 @@ pub fn build_suggestions(
         let title = renamed.unwrap_or(tab.title);
         let title_lower =
             renamed.map(|name| format!("{}\n{}", name.to_lowercase(), tab.title.to_lowercase()));
-        let mut parts = candidate_parts(&mut extra_arena, tab.url, title, tab.favicon, title_lower);
+        let mut parts = candidate_parts(
+            &mut extra_arena,
+            tab.url,
+            title,
+            tab.favicon,
+            title_lower,
+            &key,
+        );
         if renamed.is_some() {
             parts.renamed = true;
             if let Some(at) = indexed {
@@ -1871,7 +1882,69 @@ mod tests {
         assert!(has_word_prefix("héllo world", "world"));
         assert!(has_word_prefix("fooébar", "bar"));
         assert!(!has_word_prefix("foobar", "bar"));
-        assert!(!has_word_prefix("hello world", "wor"));
+        assert!(has_word_prefix("hello world", "wor"));
+        assert!(has_word_prefix("programming in rust", "prog"));
+        assert!(has_word_prefix("welcome to github", "g"));
+    }
+
+    #[test]
+    fn partial_word_prefixes_rank_multi_word_titles() {
+        let rows = [
+            PageRow {
+                url: "https://example.com/reprogramming",
+                title: "Rust Reprogramming",
+                favicon: None,
+                visits: 9,
+                last_visit: NOW,
+            },
+            PageRow {
+                url: "https://example.com/programming",
+                title: "Programming in Rust",
+                favicon: None,
+                visits: 9,
+                last_visit: NOW,
+            },
+        ];
+        let index = SuggestionIndex::build(rows, Vec::new());
+        let engines = built_in_engines();
+        let result = build_suggestions(
+            "rust prog",
+            &index,
+            &[],
+            &SuggestOptions::new(&engines[0], NOW),
+        );
+        let position = |wanted: &str| {
+            result
+                .items
+                .iter()
+                .position(|s| matches!(s, Suggestion::Page { title, .. } if title == wanted))
+        };
+        assert!(
+            position("Programming in Rust") < position("Rust Reprogramming"),
+            "{:?}",
+            result.items
+        );
+    }
+
+    #[test]
+    fn a_single_letter_matches_the_start_of_a_title_word() {
+        let rows = [PageRow {
+            url: "https://example.com/welcome",
+            title: "Welcome to GitHub",
+            favicon: None,
+            visits: 9,
+            last_visit: NOW,
+        }];
+        let index = SuggestionIndex::build(rows, Vec::new());
+        let engines = built_in_engines();
+        let result = build_suggestions("g", &index, &[], &SuggestOptions::new(&engines[0], NOW));
+        assert!(
+            result.items.iter().any(
+                |s| matches!(s, Suggestion::Page { title, .. } if title == "Welcome to GitHub")
+            ),
+            "{:?}",
+            result.items
+        );
     }
 
     #[test]
@@ -1905,7 +1978,7 @@ mod tests {
     fn oversized_favicons_are_not_copied_into_the_index() {
         let huge = format!(
             "data:image/png;base64,{}",
-            "A".repeat(MAX_INDEXED_FAVICON_BYTES + 1)
+            "A".repeat(crate::history::MAX_STORED_DATA_FAVICON_BYTES + 1)
         );
         let rows = [PageRow {
             url: "https://heavy.example/",
@@ -1917,6 +1990,24 @@ mod tests {
         let index = SuggestionIndex::build(rows, Vec::new());
         let candidate = index.get("https://heavy.example/").expect("indexed");
         assert_eq!(candidate.favicon(), None);
+    }
+
+    #[test]
+    fn long_remote_favicons_are_copied_into_the_index() {
+        let remote = format!(
+            "https://icons.example/{}",
+            "a".repeat(crate::history::MAX_STORED_DATA_FAVICON_BYTES + 1)
+        );
+        let rows = [PageRow {
+            url: "https://remote.example/",
+            title: "Remote",
+            favicon: Some(&remote),
+            visits: 1,
+            last_visit: NOW,
+        }];
+        let index = SuggestionIndex::build(rows, Vec::new());
+        let candidate = index.get("https://remote.example/").expect("indexed");
+        assert_eq!(candidate.favicon(), Some(remote.as_str()));
     }
 
     #[test]
