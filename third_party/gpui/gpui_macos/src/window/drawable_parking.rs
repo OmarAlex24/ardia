@@ -113,9 +113,9 @@ pub(super) fn park_layer(
     parking: &mut DrawableParking,
     renderer: &mut Renderer,
     instance_buffer_pool: &renderer::Context,
-) {
+) -> bool {
     let Some(layer) = renderer.layer() else {
-        return;
+        return false;
     };
     let current = layer.drawableSize();
     let current = size(
@@ -124,8 +124,11 @@ pub(super) fn park_layer(
     );
     if let Some(parked_size) = parking.park(current) {
         renderer.update_drawable_size(parked_size);
+        renderer.release_intermediate_textures();
         parking.release_pool(instance_buffer_pool);
+        return true;
     }
+    false
 }
 
 pub(super) fn park_layer_idle(
@@ -143,6 +146,7 @@ pub(super) fn park_layer_idle(
     );
     if let Some(parked_size) = parking.park_idle(current) {
         renderer.update_drawable_size(parked_size);
+        renderer.release_intermediate_textures();
         parking.release_pool(instance_buffer_pool);
         return true;
     }

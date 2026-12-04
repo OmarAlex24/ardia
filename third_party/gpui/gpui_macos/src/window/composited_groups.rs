@@ -256,6 +256,15 @@ impl CompositedHost {
         self.layers.is_empty()
     }
 
+    pub(super) fn park_drawables(&mut self) {
+        let parked = NSSize::new(1., 1.);
+        for layer in &self.layers {
+            if layer.layer.drawableSize() != parked {
+                layer.layer.setDrawableSize(parked);
+            }
+        }
+    }
+
     pub(super) fn keys(&self) -> Vec<u64> {
         self.layers.iter().map(|layer| layer.key).collect()
     }
