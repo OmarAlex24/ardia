@@ -61676,10 +61676,10 @@ index 0000000000000000000000000000000000000000..8665f33b29764ae8e829cd92cd4341aa
 +}
 diff --git a/third_party/gpui/gpui_macos/src/window/traffic_lights.rs b/third_party/gpui/gpui_macos/src/window/traffic_lights.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..503078e8e26476bb15435a15d7c1c40c9134c98e
+index 0000000000000000000000000000000000000000..e186bd5573341dd09bfad77243711fdccc0babbc
 --- /dev/null
 +++ b/third_party/gpui/gpui_macos/src/window/traffic_lights.rs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,155 @@
 +use gpui::{Pixels, Point};
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
@@ -61759,6 +61759,10 @@ index 0000000000000000000000000000000000000000..503078e8e26476bb15435a15d7c1c40c
 +    impl Pending for Frame {
 +        fn is_ready(&self) -> bool {
 +            true
++        }
++
++        fn is_stale(&self) -> bool {
++            false
 +        }
 +    }
 +
