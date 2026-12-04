@@ -8801,7 +8801,7 @@ index 5fe10dc197a24e57956ee0907115227922c11543..1cfabf09bbf38e04fd3cb691014f8045
  
  pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
 diff --git a/third_party/gpui/gpui/src/platform.rs b/third_party/gpui/gpui/src/platform.rs
-index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d2622c832eb1 100644
+index ae10f6da44709b66f152f6892b28e904be5af81c..27db3d1917f489c0c9122867ea8123a886605b66 100644
 --- a/third_party/gpui/gpui/src/platform.rs
 +++ b/third_party/gpui/gpui/src/platform.rs
 @@ -1,4 +1,5 @@
@@ -9043,7 +9043,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, _key: &AtlasKey) -> bool {
          false
-@@ -1908,12 +2055,22 @@ pub trait AtlasBackend {
+@@ -1908,19 +2055,37 @@ pub trait AtlasBackend {
          bytes: &[u8],
      ) -> Result<AtlasTile>;
  
@@ -9061,20 +9061,28 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
  
  #[doc(hidden)]
  pub struct AtlasState<Backend> {
-     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
++    tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
++    use_clock: u64,
 +    evictions: u64,
      pub backend: Backend,
  }
  
-@@ -1921,6 +2078,7 @@ impl<Backend> AtlasState<Backend> {
++struct AtlasEntry {
++    tile: AtlasTile,
++    last_used: u64,
++}
++
+ impl<Backend> AtlasState<Backend> {
      pub fn new(backend: Backend) -> Self {
          Self {
              tiles_by_key: FxHashMap::default(),
++            use_clock: 0,
 +            evictions: 0,
              backend,
          }
      }
-@@ -1929,7 +2087,14 @@ impl<Backend> AtlasState<Backend> {
+@@ -1929,7 +2094,14 @@ impl<Backend> AtlasState<Backend> {
          self.tiles_by_key.contains_key(key)
      }
  
@@ -9089,26 +9097,76 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
          self.tiles_by_key.clear();
          reset_backend(&mut self.backend);
      }
-@@ -1954,9 +2119,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
+@@ -1942,30 +2114,61 @@ impl<Backend: Default> Default for AtlasState<Backend> {
+ }
+ 
+ impl<Backend: AtlasBackend> AtlasState<Backend> {
++    pub fn evict_least_recently_used_while(
++        &mut self,
++        mut should_evict: impl FnMut(&Backend, &AtlasKey, AtlasTile) -> bool,
++    ) {
++        let mut entries = self
++            .tiles_by_key
++            .iter()
++            .map(|(key, entry)| (entry.last_used, key.clone(), entry.tile))
++            .collect::<Vec<_>>();
++        entries.sort_by_key(|(last_used, _, _)| *last_used);
++        for (_, key, tile) in entries {
++            let still_present = self
++                .tiles_by_key
++                .get(&key)
++                .is_some_and(|entry| entry.tile == tile);
++            if !still_present || !should_evict(&self.backend, &key, tile) {
++                break;
++            }
++            self.tiles_by_key.remove(&key);
++            self.evictions = self.evictions.wrapping_add(1);
++            self.backend.remove(tile);
++        }
++    }
++
+     pub fn get_or_insert_with<'a>(
+         &mut self,
+         key: AtlasKey,
+         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+     ) -> Result<Option<AtlasTile>> {
+         match self.tiles_by_key.entry(key) {
+-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
++            Entry::Occupied(mut entry) => {
++                self.use_clock = self.use_clock.wrapping_add(1);
++                entry.get_mut().last_used = self.use_clock;
++                Ok(Some(entry.get().tile))
++            }
+             Entry::Vacant(entry) => {
+                 profiling::scope!("new tile");
                  let Some((size, bytes)) = build()? else {
                      return Ok(None);
                  };
 -                let tile = self
 -                    .backend
 -                    .insert(entry.key().texture_kind(), size, &bytes)?;
+-                entry.insert(tile);
 +                let tile = self.backend.insert_for_key(entry.key(), size, &bytes)?;
-                 entry.insert(tile);
++                self.use_clock = self.use_clock.wrapping_add(1);
++                entry.insert(AtlasEntry {
++                    tile,
++                    last_used: self.use_clock,
++                });
                  Ok(Some(tile))
              }
-@@ -1965,6 +2128,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
- 
-     pub fn remove(&mut self, key: &AtlasKey) {
-         if let Some(tile) = self.tiles_by_key.remove(key) {
-+            self.evictions = self.evictions.wrapping_add(1);
-             self.backend.remove(tile);
          }
      }
-@@ -2023,6 +2187,10 @@ impl PlatformAtlas for HeadlessAtlas {
+ 
+     pub fn remove(&mut self, key: &AtlasKey) {
+-        if let Some(tile) = self.tiles_by_key.remove(key) {
+-            self.backend.remove(tile);
++        if let Some(entry) = self.tiles_by_key.remove(key) {
++            self.evictions = self.evictions.wrapping_add(1);
++            self.backend.remove(entry.tile);
+         }
+     }
+ }
+@@ -2023,6 +2226,10 @@ impl PlatformAtlas for HeadlessAtlas {
          self.0.lock().remove(key);
      }
  
@@ -9119,7 +9177,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, key: &AtlasKey) -> bool {
          self.0.lock().contains(key)
-@@ -2395,6 +2563,14 @@ impl PlatformInputHandler {
+@@ -2395,6 +2602,14 @@ impl PlatformInputHandler {
              .unwrap_or(false)
      }
  
@@ -9134,7 +9192,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      /// See [`InputHandler::text_input_configuration`].
      pub fn text_input_configuration(
          &mut self,
-@@ -2614,6 +2790,24 @@ pub trait InputHandler: 'static {
+@@ -2614,6 +2829,24 @@ pub trait InputHandler: 'static {
          false
      }
  
@@ -9159,7 +9217,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      /// Get this handler's preferences for platform text assistance.
      ///
      /// GPUI re-queries this every frame and forwards it to the platform window
-@@ -2780,6 +2974,17 @@ pub struct WindowOptions {
+@@ -2780,6 +3013,17 @@ pub struct WindowOptions {
  
      /// Whether to render the window using the Display P3 color space on macOS.
      pub use_display_p3: bool,
@@ -9177,7 +9235,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
  }
  
  /// The variables that can be configured when creating a new window
-@@ -2848,6 +3053,39 @@ pub struct WindowParams {
+@@ -2848,6 +3092,39 @@ pub struct WindowParams {
  
      #[cfg(target_os = "macos")]
      pub use_display_p3: bool,
@@ -9217,7 +9275,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
  }
  
  /// Represents the status of how a window should be opened.
-@@ -2913,6 +3151,9 @@ impl Default for WindowOptions {
+@@ -2913,6 +3190,9 @@ impl Default for WindowOptions {
              window_decorations: None,
              tabbing_identifier: None,
              use_display_p3: false,
@@ -9227,7 +9285,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
          }
      }
  }
-@@ -3013,6 +3254,8 @@ pub enum WindowBackgroundAppearance {
+@@ -3013,6 +3293,8 @@ pub enum WindowBackgroundAppearance {
      MicaBackdrop,
      /// The Mica Alt backdrop material, supported on Windows 11.
      MicaAltBackdrop,
@@ -9236,7 +9294,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
  }
  
  /// The text rendering mode to use for drawing glyphs.
-@@ -3463,15 +3706,40 @@ pub(crate) fn decode_static_image(
+@@ -3463,15 +3745,40 @@ pub(crate) fn decode_static_image(
      bytes: &[u8],
      format: image::ImageFormat,
  ) -> Result<SmallVec<[Frame; 1]>> {
@@ -9280,7 +9338,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      let orientation = decoder
          .orientation()
          .context("reading decoder's orientation")?;
-@@ -3486,16 +3754,41 @@ pub(crate) fn decode_static_image_from_decoder(
+@@ -3486,16 +3793,41 @@ pub(crate) fn decode_static_image_from_decoder(
      Ok(SmallVec::from_elem(Frame::new(data), 1))
  }
  
@@ -9299,17 +9357,17 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
  fn decode_animated_frames<'a>(
      decoder: impl image::AnimationDecoder<'a>,
 +    canvas: (u32, u32),
-+    format_name: &str,
-+) -> Result<SmallVec<[Frame; 1]>> {
+     format_name: &str,
+ ) -> Result<SmallVec<[Frame; 1]>> {
 +    decode_animated_frames_within(decoder, canvas, format_name, MAX_DECODED_BYTES)
 +}
 +
 +fn decode_animated_frames_within<'a>(
 +    decoder: impl image::AnimationDecoder<'a>,
 +    canvas: (u32, u32),
-     format_name: &str,
++    format_name: &str,
 +    budget: u64,
- ) -> Result<SmallVec<[Frame; 1]>> {
++) -> Result<SmallVec<[Frame; 1]>> {
 +    let most = frames_within(canvas, budget);
 +    if most == 0 {
 +        anyhow::bail!("{format_name} canvas is over its memory budget");
@@ -9324,7 +9382,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
                  for pixel in frame.buffer_mut().chunks_exact_mut(4) {
                      pixel.swap(0, 2);
                  }
-@@ -3510,21 +3803,35 @@ fn decode_animated_frames<'a>(
+@@ -3510,21 +3842,35 @@ fn decode_animated_frames<'a>(
      if frames.is_empty() {
          anyhow::bail!("{format_name} could not be decoded: all frames failed");
      }
@@ -9363,7 +9421,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      } else {
          decode_static_image_from_decoder(decoder)
      }
-@@ -3724,6 +4031,56 @@ mod image_tests {
+@@ -3724,6 +4070,56 @@ mod image_tests {
          }
      }
  
@@ -9420,7 +9478,7 @@ index ae10f6da44709b66f152f6892b28e904be5af81c..bbdf606a7e315ba1073b37d037e4d262
      #[test]
      fn test_animated_webp_image_to_image_data_decodes_frames() {
          // 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
-@@ -3802,6 +4159,7 @@ mod atlas_tests {
+@@ -3802,6 +4198,7 @@ mod atlas_tests {
          AtlasKey::Image(RenderImageParams {
              image_id: crate::ImageId(image_id),
              frame_index: 0,
@@ -18376,7 +18434,7 @@ index 1b9ccc4d89f46d621ab16bdf2aae5dd5c029e0cc..dc1916ef9a9bdf7908ada8fc3b2562e7
              return font_generation;
          }
 diff --git a/third_party/gpui/gpui/src/view.rs b/third_party/gpui/gpui/src/view.rs
-index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01b02d5de1 100644
+index 733373aac182f14cbd4d3c119a59d2386f173e4d..dcf3180af58d93e93d5ffa547f8c7b2a7bf6a013 100644
 --- a/third_party/gpui/gpui/src/view.rs
 +++ b/third_party/gpui/gpui/src/view.rs
 @@ -13,6 +13,7 @@ use std::{
@@ -18396,7 +18454,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
  struct ViewElementState {
      prepaint_range: Range<PrepaintStateIndex>,
      paint_range: Range<PaintIndex>,
-@@ -319,15 +322,29 @@ struct ViewElementState {
+@@ -319,15 +322,30 @@ struct ViewElementState {
      /// The entities the view accessed while it was last drawn, in any phase,
      /// restored when its prepaint is reused so the window stays subscribed.
      accessed_entities: FxHashSet<EntityId>,
@@ -18416,6 +18474,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
 +    rem_size: Pixels,
      opacity: f32,
 +    paint_effects: PaintEffects,
++    atlas_evictions: u64,
  }
  
 +type PaintEffects = (
@@ -18426,7 +18485,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
  #[cfg(not(gpui_hot_reload))]
  #[inline]
  fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
-@@ -532,64 +549,178 @@ fn prepaint_view(
+@@ -532,64 +550,181 @@ fn prepaint_view(
              return Some(element);
          }
  
@@ -18469,6 +18528,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
 +            let opacity = window.element_opacity();
 +            let paint_effects = window.next_frame.scene.paint_effects();
 +            let rem_size = window.current_rem_size();
++            let atlas_evictions = window.sprite_atlas_eviction_generation();
 +
 +            // Opacity is compared by bits so that a NaN opacity still matches itself
 +            // and the view keeps using its cache.
@@ -18487,6 +18547,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
 +                && element_state.cache_key.text_style == text_style
 +                && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
 +                && element_state.cache_key.paint_effects == paint_effects
++                && element_state.cache_key.atlas_evictions == atlas_evictions
 +                && (element_state.cache_key.rem_size == rem_size
 +                    || !(element_state.rem_dependent
 +                        || window.deferred_draws_use_rems(PrepaintStateIndex::deferred_draws(
@@ -18568,6 +18629,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
 +                        opacity,
 +                        paint_effects,
 +                        rem_size,
++                        atlas_evictions,
                      },
 -                )
 -            },
@@ -18657,7 +18719,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
  #[inline(never)]
  fn prepaint_component(
      name: &'static str,
-@@ -614,14 +745,31 @@ fn paint_view(
+@@ -614,14 +749,31 @@ fn paint_view(
  ) {
      window.with_rendered_view(entity_id, |window| {
          let caching_disabled = window.is_inspector_picking(cx);
@@ -18689,7 +18751,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
  
                      // Prepaint can only predict the opacity paint applies: an ancestor's
                      // hover or drag-over style depends on this frame's hit test, which
-@@ -629,21 +777,46 @@ fn paint_view(
+@@ -629,21 +781,46 @@ fn paint_view(
                      // actually painted, and output replayed under a different opacity is
                      // redrawn on the next frame.
                      if let Some(element) = element {
@@ -18738,7 +18800,7 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
  
                      ((), element_state)
                  },
-@@ -665,3 +838,33 @@ fn paint_component(
+@@ -665,3 +842,33 @@ fn paint_component(
          element.as_mut().unwrap().paint(window, cx);
      });
  }
@@ -18774,10 +18836,10 @@ index 733373aac182f14cbd4d3c119a59d2386f173e4d..945730c87667ed9bb148b094d65d2e01
 +mod cache_tests;
 diff --git a/third_party/gpui/gpui/src/view/cache_tests.rs b/third_party/gpui/gpui/src/view/cache_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2eefb4fe6080f64671c236b27d4941b99feb1425
+index 0000000000000000000000000000000000000000..37a573d790003b8d167ef8fa95363b9bb4f5d3af
 --- /dev/null
 +++ b/third_party/gpui/gpui/src/view/cache_tests.rs
-@@ -0,0 +1,2374 @@
+@@ -0,0 +1,2416 @@
 +use crate::{
 +    AnyView, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
 +    MouseButton, ParentElement as _, Pixels, Render, ScaledPixels, StatefulInteractiveElement as _,
@@ -19023,6 +19085,48 @@ index 0000000000000000000000000000000000000000..2eefb4fe6080f64671c236b27d4941b9
 +    notify_first_and_draw(cx);
 +    assert!(!hit(cx));
 +    assert_eq!(renders(&counters)[1], 2);
++}
++
++#[gpui::test]
++fn atlas_eviction_invalidates_cached_views(cx: &mut TestAppContext) {
++    let (window, counters) = open_list(cx, 2, px(500.), |_| {});
++    let first = window
++        .update(cx, |list, _, _| list.rows[0].entity_id())
++        .unwrap();
++    let hit = |cx: &mut TestAppContext| {
++        window
++            .update(cx, |_, window, _| window.view_cache_hit(first))
++            .unwrap()
++    };
++
++    update_list(window, cx, |_| {});
++    assert!(hit(cx));
++
++    cx.update_window(window.into(), |_, window, _| {
++        let key = crate::AtlasKey::Image(crate::RenderImageParams {
++            image_id: crate::ImageId(1_000_001),
++            frame_index: 0,
++            half_float: false,
++        });
++        let atlas = window.platform_window.sprite_atlas();
++        atlas
++            .get_or_insert_with(key.clone(), &mut || {
++                Ok(Some((
++                    size(crate::DevicePixels(1), crate::DevicePixels(1)),
++                    std::borrow::Cow::Owned(vec![0, 0, 0, 255]),
++                )))
++            })
++            .expect("insert atlas tile");
++        atlas.remove(&key);
++    })
++    .unwrap();
++
++    update_list(window, cx, |_| {});
++    assert!(!hit(cx));
++    assert_eq!(renders(&counters), [2, 2]);
++
++    update_list(window, cx, |_| {});
++    assert!(hit(cx));
 +}
 +
 +#[gpui::test]
@@ -21153,7 +21257,7 @@ index 0000000000000000000000000000000000000000..2eefb4fe6080f64671c236b27d4941b9
 +    assert!(saw_dropped.get());
 +}
 diff --git a/third_party/gpui/gpui/src/window.rs b/third_party/gpui/gpui/src/window.rs
-index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086cedfbb5b03 100644
+index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..8324d4158e48e7309550b348a4b9fb5f6470fac8 100644
 --- a/third_party/gpui/gpui/src/window.rs
 +++ b/third_party/gpui/gpui/src/window.rs
 @@ -8,28 +8,30 @@ use crate::subscription::SingleSubscriberSet;
@@ -21447,12 +21551,13 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
      pub(crate) deferred_draws: Vec<DeferredDraw>,
      pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
-@@ -1071,9 +1216,64 @@ pub(crate) struct Frame {
+@@ -1071,9 +1216,65 @@ pub(crate) struct Frame {
      #[cfg(any(feature = "inspector", debug_assertions))]
      pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
      pub(crate) tab_stops: TabStopMap,
 +    pub(crate) viewport_size: Size<Pixels>,
 +    pub(crate) generation: u64,
++    pub(crate) atlas_evictions: u64,
  }
  
 +/// For each element being prepainted, from the outermost, the first hitbox
@@ -21512,7 +21617,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  pub(crate) struct PrepaintStateIndex {
      hitboxes_index: usize,
      tooltips_index: usize,
-@@ -1083,7 +1283,7 @@ pub(crate) struct PrepaintStateIndex {
+@@ -1083,7 +1284,7 @@ pub(crate) struct PrepaintStateIndex {
      line_layout_index: LineLayoutIndex,
  }
  
@@ -21521,7 +21626,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  pub(crate) struct PaintIndex {
      scene_index: usize,
      #[cfg(any(test, feature = "test-support"))]
-@@ -1091,11 +1291,133 @@ pub(crate) struct PaintIndex {
+@@ -1091,11 +1292,133 @@ pub(crate) struct PaintIndex {
      mouse_listeners_index: usize,
      input_handlers_index: usize,
      cursor_styles_index: usize,
@@ -21655,7 +21760,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  impl Frame {
      #[cfg(any(test, feature = "test-support"))]
      pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
-@@ -1113,6 +1435,7 @@ impl Frame {
+@@ -1113,6 +1436,7 @@ impl Frame {
              dispatch_tree,
              scene: Scene::default(),
              hitboxes: Vec::new(),
@@ -21663,16 +21768,17 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              window_control_hitboxes: Vec::new(),
              deferred_draws: Vec::new(),
              input_handlers: Vec::new(),
-@@ -1130,6 +1453,8 @@ impl Frame {
+@@ -1130,6 +1454,9 @@ impl Frame {
              #[cfg(any(feature = "inspector", debug_assertions))]
              inspector_hitboxes: FxHashMap::default(),
              tab_stops: TabStopMap::default(),
 +            viewport_size: Size::default(),
 +            generation: 0,
++            atlas_evictions: 0,
          }
      }
  
-@@ -1143,6 +1468,7 @@ impl Frame {
+@@ -1143,6 +1470,7 @@ impl Frame {
          self.tooltip_requests.clear();
          self.cursor_styles.clear();
          self.hitboxes.clear();
@@ -21680,7 +21786,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.window_control_hitboxes.clear();
          self.deferred_draws.clear();
          self.tab_stops.clear();
-@@ -1179,7 +1505,10 @@ impl Frame {
+@@ -1179,7 +1507,10 @@ impl Frame {
      pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
          let mut set_hover_hitbox_count = false;
          let mut hit_test = HitTest::default();
@@ -21692,7 +21798,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
              if bounds.contains(&position) {
                  hit_test.ids.push(hitbox.id);
-@@ -1190,6 +1519,20 @@ impl Frame {
+@@ -1190,6 +1521,20 @@ impl Frame {
                      set_hover_hitbox_count = true;
                  }
                  if hitbox.behavior == HitboxBehavior::BlockMouse {
@@ -21713,7 +21819,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                      break;
                  }
              }
-@@ -1200,6 +1543,31 @@ impl Frame {
+@@ -1200,6 +1545,31 @@ impl Frame {
          hit_test
      }
  
@@ -21745,7 +21851,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
          self.focus
              .map(|focus_id| self.dispatch_tree.focus_path(focus_id))
-@@ -1265,12 +1633,19 @@ pub struct Window {
+@@ -1265,12 +1635,19 @@ pub struct Window {
      pub(crate) rendered_frame: Frame,
      pub(crate) next_frame: Frame,
      next_hitbox_id: HitboxId,
@@ -21765,7 +21871,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
      pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
      focus_lost_path: SmallVec<[FocusId; 8]>,
-@@ -1288,6 +1663,11 @@ pub struct Window {
+@@ -1288,6 +1665,11 @@ pub struct Window {
      visibility: WindowVisibility,
      pub(crate) visibility_observers:
          SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
@@ -21777,7 +21883,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      hovered: Rc<Cell<bool>>,
      pub(crate) needs_present: Rc<Cell<bool>>,
      /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
-@@ -1304,6 +1684,9 @@ pub struct Window {
+@@ -1304,6 +1686,9 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -21787,7 +21893,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1312,6 +1695,7 @@ pub struct Window {
+@@ -1312,6 +1697,7 @@ pub struct Window {
      pub(crate) focus_generation: u64,
      pending_input: Option<PendingInput>,
      pending_modifier: ModifierState,
@@ -21795,7 +21901,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
      prompt: Option<RenderablePromptHandle>,
      pub(crate) client_inset: Option<Pixels>,
-@@ -1344,6 +1728,33 @@ pub(crate) struct InputRateTracker {
+@@ -1344,6 +1730,33 @@ pub(crate) struct InputRateTracker {
  
  const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
  
@@ -21829,7 +21935,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
  #[derive(Default)]
  struct FramePacer {
-@@ -1672,6 +2083,10 @@ impl Window {
+@@ -1672,6 +2085,10 @@ impl Window {
              tabbing_identifier,
              #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
              use_display_p3,
@@ -21840,7 +21946,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          } = options;
  
          let initial_window_title = titlebar
-@@ -1717,8 +2132,14 @@ impl Window {
+@@ -1717,8 +2134,14 @@ impl Window {
                  tabbing_identifier,
                  #[cfg(target_os = "macos")]
                  use_display_p3,
@@ -21855,7 +21961,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  
          let tab_bar_visible = platform_window.tab_bar_visible();
          SystemWindowTabController::init_visible(cx, tab_bar_visible);
-@@ -1955,7 +2376,13 @@ impl Window {
+@@ -1955,7 +2378,13 @@ impl Window {
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
                  let power_state = handle
@@ -21870,7 +21976,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                      .with_context(|| {
                          format!(
                              "reading power state for frame request for window {:?}",
-@@ -1978,10 +2405,13 @@ impl Window {
+@@ -1978,10 +2407,13 @@ impl Window {
                      has_demand_besides_animation || scene_animation_interval.get().is_some();
  
                  let should_throttle = !request_frame_options.require_presentation;
@@ -21887,7 +21993,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  let min_frame_interval = minimum_frame_interval(
                      should_throttle,
                      inactive_without_high_rate_input,
-@@ -2066,7 +2496,7 @@ impl Window {
+@@ -2066,7 +2498,7 @@ impl Window {
                  }
  
                  let should_draw = invalidator.is_dirty() || force_render;
@@ -21896,7 +22002,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                      || needs_present.get()
                      || scene_animation_interval.get().is_some()
                      || high_rate_input;
-@@ -2081,12 +2511,20 @@ impl Window {
+@@ -2081,12 +2513,20 @@ impl Window {
                                  if force_render {
                                      // Bypass cached view reuse so we don't replay stale
                                      // atlas tile references after a GPU device recovery.
@@ -21918,7 +22024,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                              })
                              .with_context(|| {
                                  format!(
-@@ -2096,11 +2534,16 @@ impl Window {
+@@ -2096,11 +2536,16 @@ impl Window {
                              })
                              .log_err();
                      })
@@ -21937,7 +22043,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                          })
                          .with_context(|| {
                              format!("presenting frame for window {:?}", handle.window_id())
-@@ -2111,6 +2554,7 @@ impl Window {
+@@ -2111,6 +2556,7 @@ impl Window {
                  handle
                      .update(&mut cx, |_, window, _| {
                          if window.invalidator.is_dirty()
@@ -21945,7 +22051,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                              || !window.next_frame_callbacks.borrow().is_empty()
                              || window.scene_animation_interval.get().is_some()
                          {
-@@ -2133,6 +2577,7 @@ impl Window {
+@@ -2133,6 +2579,7 @@ impl Window {
                  if invalidator.is_dirty()
                      || !next_frame_callbacks.borrow().is_empty()
                      || scene_animation_interval.get().is_some()
@@ -21953,7 +22059,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  {
                      invalidator.wake_platform();
                  }
-@@ -2146,7 +2591,19 @@ impl Window {
+@@ -2146,7 +2593,19 @@ impl Window {
                  }
              }
          }));
@@ -21974,7 +22080,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          platform_window.on_visual_viewport_changed(Box::new({
              let mut cx = cx.to_async();
              move || {
-@@ -2172,23 +2629,17 @@ impl Window {
+@@ -2172,23 +2631,17 @@ impl Window {
                      .log_err();
              }
          }));
@@ -22002,7 +22108,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          }));
          platform_window.on_display_changed(Box::new({
              let cx = cx.to_async();
-@@ -2292,14 +2743,22 @@ impl Window {
+@@ -2292,14 +2745,22 @@ impl Window {
          }));
          platform_window.on_input({
              let mut cx = cx.to_async();
@@ -22027,7 +22133,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              })
          });
          platform_window.on_hit_test_window_control({
-@@ -2465,11 +2924,16 @@ impl Window {
+@@ -2465,11 +2926,16 @@ impl Window {
              next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
              next_frame_callbacks,
              next_hitbox_id: HitboxId(0),
@@ -22044,7 +22150,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              focus_listeners: SingleSubscriberSet::new(),
              focus_lost_listeners: SingleSubscriberSet::new(),
              focus_lost_path: SmallVec::new(),
-@@ -2486,6 +2950,11 @@ impl Window {
+@@ -2486,6 +2952,11 @@ impl Window {
              active,
              visibility,
              visibility_observers: SingleSubscriberSet::new(),
@@ -22056,7 +22162,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              hovered,
              needs_present,
              scene_animation_interval,
-@@ -2502,12 +2971,16 @@ impl Window {
+@@ -2502,12 +2973,16 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -22073,7 +22179,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              pending_input_observers: SingleSubscriberSet::new(),
              prompt: None,
              client_inset: None,
-@@ -2538,6 +3011,7 @@ impl Window {
+@@ -2538,6 +3013,7 @@ impl Window {
  pub struct DispatchEventResult {
      pub propagate: bool,
      pub default_prevented: bool,
@@ -22081,7 +22187,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  }
  
  /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-@@ -2566,16 +3040,12 @@ impl ContentMask<Pixels> {
+@@ -2566,16 +3042,12 @@ impl ContentMask<Pixels> {
  }
  
  impl Window {
@@ -22104,7 +22210,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              }
          }
      }
-@@ -2682,6 +3152,92 @@ impl Window {
+@@ -2682,6 +3154,92 @@ impl Window {
              }))
      }
  
@@ -22197,7 +22303,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Registers a callback to be invoked when the window appearance changes.
      pub fn observe_window_appearance(
          &self,
-@@ -2825,6 +3381,31 @@ impl Window {
+@@ -2825,6 +3383,31 @@ impl Window {
          }
      }
  
@@ -22229,7 +22335,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Accessor for the text system.
      pub fn text_system(&self) -> &Rc<WindowTextSystem> {
          &self.text_system
-@@ -3079,12 +3660,38 @@ impl Window {
+@@ -3079,12 +3662,38 @@ impl Window {
      }
  
      /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -22269,7 +22375,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
  
      /// Schedule a frame to be drawn on the next animation frame.
-@@ -3099,6 +3706,7 @@ impl Window {
+@@ -3099,6 +3708,7 @@ impl Window {
      /// which automatically respects [`App::reduce_motion`]. When using this
      /// method directly for decorative motion, check [`App::reduce_motion`]
      /// and skip the frame request when it is set.
@@ -22277,7 +22383,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub fn request_animation_frame(&self) {
          let entity = self.current_view();
          self.on_next_frame(move |_, cx| cx.notify(entity));
-@@ -3123,6 +3731,21 @@ impl Window {
+@@ -3123,6 +3733,21 @@ impl Window {
          count
      }
  
@@ -22299,7 +22405,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Spawn the future returned by the given closure on the application thread pool.
      /// The closure is provided a handle to the current window and an `AsyncWindowContext` for
      /// use within your future.
-@@ -3185,6 +3808,38 @@ impl Window {
+@@ -3185,6 +3810,38 @@ impl Window {
              .retain(|callback| callback(self, cx));
      }
  
@@ -22338,7 +22444,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
          let moved_to = handle
              .update(cx, |_, window, _| {
-@@ -3261,18 +3916,35 @@ impl Window {
+@@ -3261,18 +3918,43 @@ impl Window {
          self.platform_window.insets()
      }
  
@@ -22359,6 +22465,10 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
 +            scale.is_finite() && scale > 0. && scale <= 1.,
 +            "render_to_image scale must be in (0, 1], got {scale}"
 +        );
++        anyhow::ensure!(
++            self.sprite_atlas_eviction_generation() == self.rendered_frame.atlas_evictions,
++            "render_to_image scene predates a sprite atlas eviction"
++        );
 +        self.platform_window
 +            .render_to_image(&self.rendered_frame.scene, scale)
 +    }
@@ -22368,6 +22478,10 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
 +        anyhow::ensure!(
 +            scale.is_finite() && scale > 0. && scale <= 1.,
 +            "render_to_float_image scale must be in (0, 1], got {scale}"
++        );
++        anyhow::ensure!(
++            self.sprite_atlas_eviction_generation() == self.rendered_frame.atlas_evictions,
++            "render_to_float_image scene predates a sprite atlas eviction"
 +        );
          self.platform_window
 -            .render_to_image(&self.rendered_frame.scene)
@@ -22381,7 +22495,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub fn rendered_scene(&self) -> &Scene {
          &self.rendered_frame.scene
      }
-@@ -3283,13 +3955,13 @@ impl Window {
+@@ -3283,13 +3965,13 @@ impl Window {
      /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
      #[cfg(any(test, feature = "test-support"))]
      pub fn painted_quads(&self) -> Vec<Quad> {
@@ -22397,7 +22511,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
  
      /// Set the content size of the window.
-@@ -3476,15 +4148,45 @@ impl Window {
+@@ -3476,13 +4158,43 @@ impl Window {
              .set_background_appearance(background_appearance);
      }
  
@@ -22412,8 +22526,6 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  
 -    /// Set the path of the file this window represents.
 -    /// On macOS, this sets the window's accessibility document property (AXDocument).
--    pub fn set_document_path(&self, path: Option<&std::path::Path>) {
--        self.platform_window.set_document_path(path);
 +    /// Sets the gradients the backdrop layer draws above its base tint and
 +    /// below its grain. A `base` gradient replaces the spec's three-stop one.
 +    pub fn set_backdrop_gradients(&self, gradients: crate::BackdropGradients) {
@@ -22445,12 +22557,10 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
 +
 +    /// Set the path of the file this window represents.
 +    /// On macOS, this sets the window's accessibility document property (AXDocument).
-+    pub fn set_document_path(&self, path: Option<&std::path::Path>) {
-+        self.platform_window.set_document_path(path);
+     pub fn set_document_path(&self, path: Option<&std::path::Path>) {
+         self.platform_window.set_document_path(path);
      }
- 
-     /// Determine the display on which the window is visible.
-@@ -3522,6 +4224,11 @@ impl Window {
+@@ -3522,6 +4234,11 @@ impl Window {
      /// The size of an em for the base font of the application. Adjusting this value allows the
      /// UI to scale, just like zooming a web page.
      pub fn rem_size(&self) -> Pixels {
@@ -22462,7 +22572,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.rem_size_override_stack
              .last()
              .copied()
-@@ -3585,7 +4292,8 @@ impl Window {
+@@ -3585,7 +4302,8 @@ impl Window {
  
      /// The line height associated with the current text style.
      pub fn line_height(&self) -> Pixels {
@@ -22472,7 +22582,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
  
      /// Rounds a logical value to the nearest device pixel.
-@@ -3852,6 +4560,8 @@ impl Window {
+@@ -3852,6 +4570,8 @@ impl Window {
      /// the contents of the new [`Scene`], use [`Self::present`].
      #[profiling::function]
      pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
@@ -22481,7 +22591,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          // Drain every draw in profiler builds so a previous frame's
          // first-invalidation timestamp can't be attributed to this one.
          #[cfg(feature = "profiler")]
-@@ -3867,6 +4577,13 @@ impl Window {
+@@ -3867,6 +4587,14 @@ impl Window {
              self.refresh();
          }
          self.invalidate_entities();
@@ -22492,10 +22602,11 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
 +            crate::view::NEVER_DRAWN => crate::view::NEVER_DRAWN + 1,
 +            generation => generation,
 +        };
++        self.next_frame.atlas_evictions = self.sprite_atlas_eviction_generation();
          cx.entities.clear_accessed();
          debug_assert!(self.rendered_entity_stack.is_empty());
          self.invalidator.set_dirty(false);
-@@ -4010,6 +4727,19 @@ impl Window {
+@@ -4010,6 +4738,19 @@ impl Window {
              self.debug_frame_overlay.record_frame(draw_duration);
          }
  
@@ -22515,7 +22626,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          // Exit the scope to obtain the arena-clear token this draw owes; the
          // scope's teardown itself happens in `ElementArenaScope::drop`.
          arena_scope.exit(&cx.element_arena)
-@@ -4036,12 +4766,12 @@ impl Window {
+@@ -4036,12 +4777,12 @@ impl Window {
      }
  
      #[profiling::function]
@@ -22530,7 +22641,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          #[cfg(feature = "profiler")]
          self.window_profiler.record_present(
              present_start,
-@@ -4051,8 +4781,33 @@ impl Window {
+@@ -4051,8 +4792,33 @@ impl Window {
                  || self.scene_animation_interval.get().is_some(),
              self.scene_animation_interval.get().is_some(),
          );
@@ -22565,7 +22676,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
  
      /// Presents the most recently drawn frame if it hasn't been presented yet.
-@@ -4106,13 +4861,14 @@ impl Window {
+@@ -4106,13 +4872,14 @@ impl Window {
      fn draw_roots(&mut self, cx: &mut App) {
          self.invalidator.set_phase(DrawPhase::Prepaint);
          self.tooltip_bounds.take();
@@ -22581,7 +22692,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
              {
-@@ -4134,12 +4890,11 @@ impl Window {
+@@ -4134,12 +4901,11 @@ impl Window {
          // stretches to fill the viewport unless explicitly sized, window roots
          // fill the window when their size is `auto`.
          let scale_factor = self.scale_factor();
@@ -22597,7 +22708,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.layout_engine
              .as_mut()
              .unwrap()
-@@ -4167,7 +4922,10 @@ impl Window {
+@@ -4167,7 +4933,10 @@ impl Window {
          } else if let Some(active_drag) = cx.active_drag.take() {
              let mut element = active_drag.view.clone().into_any_element();
              let offset = self.mouse_position() - active_drag.cursor_offset;
@@ -22608,7 +22719,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              active_drag_element = Some(element);
              cx.active_drag = Some(active_drag);
          } else {
-@@ -4177,8 +4935,7 @@ impl Window {
+@@ -4177,8 +4946,7 @@ impl Window {
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
          // Now actually paint the elements.
@@ -22618,7 +22729,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.invalidator.set_phase(DrawPhase::Paint);
          root_element.paint(self, cx);
  
-@@ -4198,13 +4955,18 @@ impl Window {
+@@ -4198,13 +4966,18 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -22641,7 +22752,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
  
          // a11y may have been activated/deactivated halfway through the frame
          let a11y_active_start_of_frame = self.a11y.is_active();
-@@ -4348,25 +5110,39 @@ impl Window {
+@@ -4348,25 +5121,39 @@ impl Window {
                      )
                  };
                  self.next_frame.dispatch_tree.set_active_node(parent_node);
@@ -22686,7 +22797,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  } else {
                      cx.entities.extend_accessed(
                          self.next_frame.deferred_draws[deferred_draw_ix]
-@@ -4374,8 +5150,19 @@ impl Window {
+@@ -4374,8 +5161,19 @@ impl Window {
                              .iter()
                              .copied(),
                      );
@@ -22707,7 +22818,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  let prepaint_end = self.prepaint_index();
                  self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                      prepaint_start..prepaint_end;
-@@ -4408,19 +5195,34 @@ impl Window {
+@@ -4408,19 +5206,34 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -22746,7 +22857,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              }
              let paint_end = self.paint_index();
              deferred_draw.paint_range = paint_start..paint_end;
-@@ -4448,11 +5250,24 @@ impl Window {
+@@ -4448,11 +5261,24 @@ impl Window {
      }
  
      pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
@@ -22776,7 +22887,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.next_frame.tooltip_requests.extend(
              self.rendered_frame.tooltip_requests
                  [range.start.tooltips_index..range.end.tooltips_index]
-@@ -4492,9 +5307,13 @@ impl Window {
+@@ -4492,9 +5318,13 @@ impl Window {
                      priority: deferred_draw.priority,
                      element: None,
                      absolute_offset: deferred_draw.absolute_offset,
@@ -22790,7 +22901,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  }),
          );
      }
-@@ -4507,6 +5326,7 @@ impl Window {
+@@ -4507,6 +5337,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -22798,7 +22909,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4528,6 +5348,12 @@ impl Window {
+@@ -4528,6 +5359,12 @@ impl Window {
                  .iter()
                  .cloned(),
          );
@@ -22811,7 +22922,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          self.next_frame.input_handlers.extend(
              self.rendered_frame.input_handlers
                  [range.start.input_handlers_index..range.end.input_handlers_index]
-@@ -4553,9 +5379,11 @@ impl Window {
+@@ -4553,9 +5390,11 @@ impl Window {
  
          self.text_system
              .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
@@ -22824,7 +22935,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          );
      }
  
-@@ -4664,6 +5492,515 @@ impl Window {
+@@ -4664,6 +5503,519 @@ impl Window {
          result
      }
  
@@ -23036,6 +23147,10 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
 +
 +    pub(crate) fn is_view_caching_disabled(&self) -> bool {
 +        self.view_cache_disabled > 0
++    }
++
++    pub(crate) fn sprite_atlas_eviction_generation(&self) -> u64 {
++        self.sprite_atlas.eviction_generation()
 +    }
 +
 +    #[allow(missing_docs)]
@@ -23340,7 +23455,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      pub(crate) fn with_element_opacity<R>(
          &mut self,
          opacity: Option<f32>,
-@@ -4690,8 +6027,32 @@ impl Window {
+@@ -4690,8 +6042,32 @@ impl Window {
      pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
          self.invalidator.debug_assert_prepaint();
          let index = self.prepaint_index();
@@ -23373,7 +23488,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              self.next_frame.hitboxes.truncate(index.hitboxes_index);
              self.next_frame
                  .tooltip_requests
-@@ -4733,7 +6094,11 @@ impl Window {
+@@ -4733,7 +6109,11 @@ impl Window {
      /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
      /// time.
      pub fn use_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
@@ -23386,7 +23501,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
  
      /// Asynchronously load an asset, if the asset hasn't finished loading or doesn't exist this will return None.
-@@ -4742,7 +6107,11 @@ impl Window {
+@@ -4742,7 +6122,11 @@ impl Window {
      /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
      /// time.
      pub fn get_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
@@ -23399,7 +23514,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      }
      /// Obtain the current element offset. This method should only be called during the
      /// prepaint phase of element drawing.
-@@ -4971,13 +6340,17 @@ impl Window {
+@@ -4971,13 +6355,17 @@ impl Window {
              element_id_stack: self.element_id_stack.clone(),
              text_style_stack: self.text_style_stack.clone(),
              content_mask,
@@ -23418,7 +23533,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          });
      }
  
-@@ -5008,6 +6381,27 @@ impl Window {
+@@ -5008,6 +6396,27 @@ impl Window {
          bounds: Bounds<Pixels>,
          corner_radii: Corners<Pixels>,
          shadows: &[BoxShadow],
@@ -23446,7 +23561,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      ) {
          self.invalidator.debug_assert_paint();
  
-@@ -5018,12 +6412,26 @@ impl Window {
+@@ -5018,12 +6427,26 @@ impl Window {
              if shadow.inset {
                  continue;
              }
@@ -23475,7 +23590,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              self.next_frame.scene.insert_primitive(Shadow {
                  order: 0,
                  blur_radius,
-@@ -5035,7 +6443,7 @@ impl Window {
+@@ -5035,7 +6458,7 @@ impl Window {
                  shape_bounds,
                  shape_corner_radii: corner_radii.scale(scale_factor),
                  inset: false.into(),
@@ -23484,7 +23599,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              });
          }
      }
-@@ -5080,7 +6488,7 @@ impl Window {
+@@ -5080,7 +6503,7 @@ impl Window {
                  shape_bounds: self.cover_bounds(hole),
                  shape_corner_radii: hole_corner_radii.scale(scale_factor),
                  inset: true.into(),
@@ -23493,7 +23608,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              });
          }
      }
-@@ -5165,7 +6573,12 @@ impl Window {
+@@ -5165,7 +6588,12 @@ impl Window {
  
          let is_rectangle =
              quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
@@ -23507,7 +23622,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              self.next_frame.scene.insert_primitive(quad);
              return;
          }
-@@ -5252,7 +6665,22 @@ impl Window {
+@@ -5252,7 +6680,22 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -23531,7 +23646,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          let opacity = self.element_opacity();
          let color: Background = color.into();
          self.next_frame.scene.insert_primitive(PaintedPath::new(
-@@ -5590,20 +7018,19 @@ impl Window {
+@@ -5590,20 +7033,19 @@ impl Window {
              return Ok(());
          }
  
@@ -23560,7 +23675,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  )))
              })?
              .expect("Callback above only returns Some");
-@@ -5669,6 +7096,114 @@ impl Window {
+@@ -5669,6 +7111,114 @@ impl Window {
          Ok(())
      }
  
@@ -23675,7 +23790,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Paint a surface into the scene for the next frame at the current z-index.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
-@@ -5694,13 +7229,13 @@ impl Window {
+@@ -5694,13 +7244,13 @@ impl Window {
  
      /// Removes an image from the sprite atlas.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
@@ -23693,7 +23808,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          }
  
          Ok(())
-@@ -5709,15 +7244,11 @@ impl Window {
+@@ -5709,15 +7259,11 @@ impl Window {
      /// Returns whether every frame of an image is present in the sprite atlas.
      #[cfg(any(test, feature = "test-support"))]
      pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
@@ -23712,7 +23827,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              })
      }
  
-@@ -5737,7 +7268,7 @@ impl Window {
+@@ -5737,7 +7283,7 @@ impl Window {
  
          cx.layout_id_buffer.clear();
          cx.layout_id_buffer.extend(children);
@@ -23721,7 +23836,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          let scale_factor = self.scale_factor();
  
          let scope = self.element_id_stack.hash();
-@@ -5828,7 +7359,7 @@ impl Window {
+@@ -5828,7 +7374,7 @@ impl Window {
      {
          self.invalidator.debug_assert_prepaint();
  
@@ -23730,7 +23845,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          let scale_factor = self.scale_factor();
          let scope = self.element_id_stack.hash();
          self.layout_engine.as_mut().unwrap().request_keyed_measure(
-@@ -5899,7 +7430,7 @@ impl Window {
+@@ -5899,7 +7445,7 @@ impl Window {
      pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
          self.invalidator.debug_assert_prepaint();
  
@@ -23739,7 +23854,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          let id = self.next_hitbox_id;
          self.next_hitbox_id = self.next_hitbox_id.next();
          let hitbox = Hitbox {
-@@ -5907,11 +7438,63 @@ impl Window {
+@@ -5907,11 +7453,63 @@ impl Window {
              bounds,
              content_mask,
              behavior,
@@ -23803,7 +23918,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Set a hitbox which will act as a control area of the platform window.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
-@@ -6220,7 +7803,7 @@ impl Window {
+@@ -6220,7 +7818,7 @@ impl Window {
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
@@ -23812,7 +23927,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          // Track input modality for focus-visible styling and hover suppression.
          // Hover is suppressed during keyboard modality so that keyboard navigation
          // doesn't show hover highlights on the item under the mouse cursor.
-@@ -6301,6 +7884,18 @@ impl Window {
+@@ -6301,6 +7899,18 @@ impl Window {
                          modifiers: Modifiers::default(),
                      })
                  }
@@ -23831,7 +23946,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                  FileDropEvent::Pending { position } => {
                      self.mouse_position = position;
                      PlatformInput::MouseMove(MouseMoveEvent {
-@@ -6356,8 +7951,14 @@ impl Window {
+@@ -6356,8 +7966,14 @@ impl Window {
          };
  
          if let Some(any_mouse_event) = event.mouse_event() {
@@ -23846,7 +23961,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
              self.dispatch_key_event(any_key_event, cx);
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
-@@ -6378,7 +7979,7 @@ impl Window {
+@@ -6378,7 +7994,7 @@ impl Window {
          // is the last chance for drag listeners to see the pointer leave and reset their state.
          self.promote_external_drag_to_platform(&event, cx);
  
@@ -23855,7 +23970,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          if caused_invalidation {
              self.input_rate_tracker.borrow_mut().record_input();
          }
-@@ -6388,6 +7989,7 @@ impl Window {
+@@ -6388,6 +8004,7 @@ impl Window {
          DispatchEventResult {
              propagate: cx.propagate_event,
              default_prevented: self.default_prevented,
@@ -23863,7 +23978,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          }
      }
  
-@@ -6644,6 +8246,11 @@ impl Window {
+@@ -6644,6 +8261,11 @@ impl Window {
          }
      }
  
@@ -23875,7 +23990,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
          if self.invalidator.is_dirty() {
              self.draw(cx).clear(cx);
-@@ -6672,6 +8279,7 @@ impl Window {
+@@ -6672,6 +8294,7 @@ impl Window {
                          key: key.to_string(),
                          key_char: None,
                          modifiers: Modifiers::default(),
@@ -23883,7 +23998,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
                      });
                  }
              }
-@@ -7276,6 +8884,15 @@ impl Window {
+@@ -7276,6 +8899,15 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -23899,7 +24014,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -7376,6 +8993,25 @@ impl Window {
+@@ -7376,6 +9008,25 @@ impl Window {
          self.prompt.is_some()
      }
  
@@ -23925,7 +24040,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Returns the current context stack.
      pub fn context_stack(&self) -> Vec<KeyContext> {
          let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-@@ -7662,6 +9298,46 @@ impl Window {
+@@ -7662,6 +9313,46 @@ impl Window {
          self.a11y.debug_tree_json()
      }
  
@@ -23972,7 +24087,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Register a listener for an accessibility action on a specific node.
      /// The listener will be called when a screen reader requests the given
      /// action on the node identified by `node_id`.
-@@ -7701,6 +9377,17 @@ impl Window {
+@@ -7701,6 +9392,17 @@ impl Window {
              }
          }
  
@@ -23990,7 +24105,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
          // Fall back to built-in action handling.
          match request.action {
              accesskit::Action::Click => {
-@@ -8521,6 +10208,31 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8521,6 +10223,31 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
  
  #[cfg(test)]
  mod tests {
@@ -24022,7 +24137,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      use std::{
          cell::{Cell, RefCell},
          path::PathBuf,
-@@ -8540,6 +10252,45 @@ mod tests {
+@@ -8540,6 +10267,45 @@ mod tests {
          size,
      };
  
@@ -24068,7 +24183,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8642,6 +10393,258 @@ mod tests {
+@@ -8642,6 +10408,258 @@ mod tests {
          assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
      }
  
@@ -24327,7 +24442,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      #[cfg(feature = "profiler")]
      #[gpui::test]
      fn test_frame_requests_and_skips_are_journaled(cx: &mut TestAppContext) {
-@@ -8910,6 +10913,30 @@ mod tests {
+@@ -8910,6 +10928,30 @@ mod tests {
          assert_eq!(state["visibility"]["platform"], "Hidden");
      }
  
@@ -24358,7 +24473,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      /// Visibility transitions reach observers exactly once each, with the new
      /// state already stored on the window, and never wake the platform for a
      /// frame: the platform requests one itself when it resumes presenting.
-@@ -9607,6 +11634,45 @@ mod tests {
+@@ -9607,6 +11649,45 @@ mod tests {
          assert_eq!(observed_appearance.get(), Some(WindowAppearance::Dark));
      }
  
@@ -24404,7 +24519,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      #[gpui::test]
      fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
          let window = cx.add_window(|_, _| Empty);
-@@ -9746,6 +11812,64 @@ mod tests {
+@@ -9746,6 +11827,64 @@ mod tests {
          assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
      }
  
@@ -24469,7 +24584,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..e155d8db1eb0f281af853ec7aeb086ce
      struct FileDragView {
          path: PathBuf,
          observed_drag_moves: Rc<RefCell<Vec<Point<Pixels>>>>,
-@@ -10744,6 +12868,69 @@ mod tests {
+@@ -10744,6 +12883,69 @@ mod tests {
          });
      }
  
@@ -28939,10 +29054,10 @@ index 0000000000000000000000000000000000000000..a40eafcf2032a3cae4282e822a0354fb
 +}
 diff --git a/third_party/gpui/gpui_apple/src/metal_atlas.rs b/third_party/gpui/gpui_apple/src/metal_atlas.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a85fe79fb
+index 0000000000000000000000000000000000000000..79da278f5c5c174a62758b1f55c31bb9c6bedc31
 --- /dev/null
 +++ b/third_party/gpui/gpui_apple/src/metal_atlas.rs
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1325 @@
 +use anyhow::{Context as _, Result, ensure};
 +use dispatch2::{
 +    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
@@ -28970,6 +29085,9 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +};
 +
 +pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
++
++const MAX_LIVE_ATLAS_BYTES: u64 = 192 * 1024 * 1024;
++const TARGET_LIVE_ATLAS_BYTES: u64 = 128 * 1024 * 1024;
 +
 +pub(crate) type AtlasReclaimable = Arc<dyn Fn() + Send + Sync>;
 +
@@ -29071,6 +29189,9 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            gpu_reads: Arc::default(),
 +            retired_tiles: VecDeque::new(),
 +            retired_textures: VecDeque::new(),
++            live_bytes: 0,
++            max_live_bytes: MAX_LIVE_ATLAS_BYTES,
++            target_live_bytes: TARGET_LIVE_ATLAS_BYTES,
 +            #[cfg(test)]
 +            retired_tiles_examined: 0,
 +        })))
@@ -29086,6 +29207,10 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +
 +    pub fn evict_all(&self) {
 +        self.0.lock().clear(|backend| backend.retire_all_textures());
++    }
++
++    pub fn live_bytes(&self) -> u64 {
++        self.0.lock().backend.live_bytes
 +    }
 +
 +    #[cfg(test)]
@@ -29174,6 +29299,9 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +    gpu_reads: Arc<AtlasGpuReads>,
 +    retired_tiles: VecDeque<(u64, AtlasTile)>,
 +    retired_textures: VecDeque<(u64, MetalAtlasTexture)>,
++    live_bytes: u64,
++    max_live_bytes: u64,
++    target_live_bytes: u64,
 +    #[cfg(test)]
 +    retired_tiles_examined: usize,
 +}
@@ -29184,7 +29312,12 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +        key: AtlasKey,
 +        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
 +    ) -> Result<Option<AtlasTile>> {
-+        self.0.lock().get_or_insert_with(key, build)
++        let mut state = self.0.lock();
++        let result = state.get_or_insert_with(key.clone(), build);
++        if matches!(result, Ok(Some(_))) {
++            enforce_live_byte_budget(&mut state, &key);
++        }
++        result
 +    }
 +
 +    fn remove(&self, key: &AtlasKey) {
@@ -29198,6 +29331,20 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +    fn eviction_generation(&self) -> u64 {
 +        self.0.lock().eviction_generation()
 +    }
++
++    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
++    fn contains(&self, key: &AtlasKey) -> bool {
++        self.0.lock().contains(key)
++    }
++}
++
++fn enforce_live_byte_budget(state: &mut AtlasState<MetalAtlasTextures>, pinned_key: &AtlasKey) {
++    if state.backend.live_bytes <= state.backend.max_live_bytes {
++        return;
++    }
++    state.evict_least_recently_used_while(|backend, key, _| {
++        key != pinned_key && backend.live_bytes > backend.target_live_bytes
++    });
 +}
 +
 +impl MetalAtlasTextures {
@@ -29254,7 +29401,7 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            return;
 +        }
 +        let mut finished = Vec::new();
-+        let finished_textures = {
++        {
 +            let mut progress = self.gpu_reads.progress.lock();
 +            while let Some((serial, _)) = self.retired_tiles.front() {
 +                #[cfg(test)]
@@ -29278,12 +29425,10 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +                }
 +            }
 +            progress.retired = self.retired_tiles.len() + self.retired_textures.len();
-+            finished_textures
-+        };
++        }
 +        for tile in finished {
 +            self.release_tile(tile);
 +        }
-+        drop(finished_textures);
 +    }
 +
 +    fn retire_texture(&mut self, texture: MetalAtlasTexture) {
@@ -29297,9 +29442,10 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +        self.reclaim_finished_tiles();
 +        let mut retired = Vec::new();
 +        for textures in [&mut self.monochrome_textures, &mut self.polychrome_textures] {
-+            textures.free_list.clear();
-+            for slot in &mut textures.textures {
++            for (index, slot) in textures.textures.iter_mut().enumerate() {
 +                if let Some(texture) = slot.take() {
++                    self.live_bytes = self.live_bytes.saturating_sub(texture.bytes);
++                    textures.free_list.push(index);
 +                    retired.push(texture);
 +                }
 +            }
@@ -29330,6 +29476,7 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            texture.allocator.deallocate(tile.tile_id.into());
 +            texture.decrement_ref_count();
 +            if texture.is_unreferenced() {
++                self.live_bytes = self.live_bytes.saturating_sub(texture.bytes);
 +                textures.free_list.push(id.index as usize);
 +            } else {
 +                *texture_slot = Some(texture);
@@ -29412,6 +29559,8 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            texture_list.textures.push(None);
 +            index
 +        });
++        let bytes = texture_byte_size(size, format);
++        self.live_bytes = self.live_bytes.saturating_add(bytes);
 +
 +        let atlas_texture = MetalAtlasTexture {
 +            id: AtlasTextureId {
@@ -29422,6 +29571,7 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            metal_texture,
 +            format,
 +            live_atlas_keys: 0,
++            bytes,
 +        };
 +
 +        Ok(texture_list.textures[index].insert(atlas_texture))
@@ -29443,6 +29593,7 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +    metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
 +    format: MTLPixelFormat,
 +    live_atlas_keys: u32,
++    bytes: u64,
 +}
 +
 +impl MetalAtlasTexture {
@@ -29559,6 +29710,18 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +            bytes_per_row,
 +        })
 +    }
++}
++
++fn texture_byte_size(size: Size<DevicePixels>, format: MTLPixelFormat) -> u64 {
++    let bytes_per_pixel = match format {
++        MTLPixelFormat::A8Unorm => 1,
++        MTLPixelFormat::BGRA8Unorm => 4,
++        MTLPixelFormat::RGBA16Float => 8,
++        _ => 4,
++    };
++    u64::from(size.width.0.max(0) as u32)
++        .saturating_mul(u64::from(size.height.0.max(0) as u32))
++        .saturating_mul(bytes_per_pixel)
 +}
 +
 +fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -29919,8 +30082,60 @@ index 0000000000000000000000000000000000000000..a384e1e00ec95f71f066700effbc762a
 +        assert!(atlas.metal_texture(tile.texture_id).is_none());
 +        assert_eq!(atlas.0.lock().backend.retired_textures.len(), 0);
 +        let replacement = insert_tile(&atlas, key, tile.bounds.size);
-+        assert_ne!(replacement.texture_id, tile.texture_id);
++        assert_eq!(replacement.texture_id, tile.texture_id);
 +        assert!(atlas.metal_texture(replacement.texture_id).is_some());
++    }
++
++    #[test]
++    fn evicted_texture_slots_are_reused_without_growing_the_texture_list() {
++        let Some(atlas) = create_atlas() else {
++            return;
++        };
++        let key = make_image_key(1, 0);
++        let tile_size = Size {
++            width: DevicePixels(350),
++            height: DevicePixels(350),
++        };
++        let first = insert_tile(&atlas, key.clone(), tile_size);
++        let live_bytes = atlas.live_bytes();
++        assert!(live_bytes > 0);
++        for _ in 0..4 {
++            atlas.evict_all();
++            assert_eq!(atlas.live_bytes(), 0);
++            let replacement = insert_tile(&atlas, key.clone(), tile_size);
++            assert_eq!(replacement.texture_id, first.texture_id);
++            assert_eq!(atlas.live_bytes(), live_bytes);
++        }
++        let state = atlas.0.lock();
++        assert_eq!(state.backend.polychrome_textures.textures.len(), 1);
++        assert_eq!(state.backend.polychrome_textures.free_list.len(), 0);
++    }
++
++    #[test]
++    fn live_byte_budget_evicts_least_recently_used_tiles() {
++        let Some(atlas) = create_atlas() else {
++            return;
++        };
++        let texture_bytes = 512u64 * 512 * 4;
++        {
++            let mut state = atlas.0.lock();
++            state.backend.max_live_bytes = texture_bytes * 2;
++            state.backend.target_live_bytes = texture_bytes;
++        }
++        let tile_size = Size {
++            width: DevicePixels(350),
++            height: DevicePixels(350),
++        };
++        let first = make_image_key(1, 0);
++        let second = make_image_key(2, 0);
++        let third = make_image_key(3, 0);
++        insert_tile(&atlas, first.clone(), tile_size);
++        insert_tile(&atlas, second.clone(), tile_size);
++        insert_tile(&atlas, third.clone(), tile_size);
++        assert!(!atlas.contains(&first));
++        assert!(!atlas.contains(&second));
++        assert!(atlas.contains(&third));
++        assert!(atlas.live_bytes() <= texture_bytes);
 +    }
 +
 +    #[test]
@@ -44824,7 +45039,7 @@ index 0000000000000000000000000000000000000000..5c026ffb0373e952a7030e6d00ed8c76
 +    }
 +}
 diff --git a/third_party/gpui/gpui_macos/src/window.rs b/third_party/gpui/gpui_macos/src/window.rs
-index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef8281f7b8 100644
+index 2601fc55ee14367935a091d77833540d25156e4e..fdf4594b71fef57b877fafcfdab852307b127236 100644
 --- a/third_party/gpui/gpui_macos/src/window.rs
 +++ b/third_party/gpui/gpui_macos/src/window.rs
 @@ -1,31 +1,36 @@
@@ -45095,7 +45310,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      do_command_handled: Option<bool>,
      external_files_dragged: bool,
      // Whether the next left-mouse click is also the focusing click.
-@@ -710,14 +735,84 @@ struct MacWindowState {
+@@ -710,14 +735,101 @@ struct MacWindowState {
      toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
      activated_least_once: bool,
      closed: Arc<AtomicBool>,
@@ -45122,6 +45337,23 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    deferred_presents:
 +        deferred_presents::DeferredPresents<renderer::DeferredPresent, native_views::Layout>,
 +    deferred_present_delivery: Option<deferred_presents::DeferredPresentDelivery>,
++}
++
++fn finish_drawable_park(
++    parked: bool,
++    occlusion_parked: bool,
++    composited_groups: &mut composited_groups::CompositedHost,
++    renderer: &renderer::Renderer,
++) -> bool {
++    if parked {
++        composited_groups.park_drawables();
++    }
++    let atlas = renderer.sprite_atlas();
++    if occlusion_parked && atlas.live_bytes() > 0 {
++        atlas.evict_all();
++        return true;
++    }
++    false
  }
  
  impl MacWindowState {
@@ -45182,7 +45414,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          if !self.native_titlebar_visible {
              self.update_native_titlebar_visibility();
          }
-@@ -753,30 +848,55 @@ impl MacWindowState {
+@@ -753,30 +865,55 @@ impl MacWindowState {
                      button_height + traffic_light_position.y + traffic_light_position.y;
  
                  let mut titlebar_frame = titlebar_container.frame();
@@ -45253,7 +45485,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
          }
      }
-@@ -789,7 +909,10 @@ impl MacWindowState {
+@@ -789,7 +926,10 @@ impl MacWindowState {
              return;
          };
          if let Some(titlebar_container) = Self::titlebar_container(&close_button) {
@@ -45265,7 +45497,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          }
      }
  
-@@ -824,13 +947,17 @@ impl MacWindowState {
+@@ -824,13 +964,17 @@ impl MacWindowState {
      fn capture_traffic_light_frames(&self) -> Option<TrafficLightFrames> {
          let buttons = self.traffic_light_buttons()?;
          let titlebar_container = Self::titlebar_container(&buttons.close)?;
@@ -45286,7 +45518,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  
      fn native_window(&self) -> &NSWindow {
-@@ -859,6 +986,13 @@ impl MacWindowState {
+@@ -859,6 +1003,13 @@ impl MacWindowState {
  
      fn restore_traffic_light(&mut self) {
          if let Some(frames) = self.traffic_light_frames.take() {
@@ -45300,7 +45532,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              let Some(buttons) = self.traffic_light_buttons() else {
                  return;
              };
-@@ -866,27 +1000,28 @@ impl MacWindowState {
+@@ -866,27 +1017,28 @@ impl MacWindowState {
                  return;
              };
  
@@ -45345,7 +45577,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              return;
          }
          match &mut self.frame_source {
-@@ -903,6 +1038,8 @@ impl MacWindowState {
+@@ -903,6 +1055,8 @@ impl MacWindowState {
                      }
                  });
                  if let Some(source) = source {
@@ -45354,7 +45586,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                      metal_frames.replace(Some(source));
                      self.renderer.set_display_link_attached(true);
                  }
-@@ -922,6 +1059,98 @@ impl MacWindowState {
+@@ -922,6 +1076,91 @@ impl MacWindowState {
          }
      }
  
@@ -45368,35 +45600,28 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    }
 +
 +    fn park_drawables(&mut self) {
-+        let was_parked = self.drawable_parking.is_parked();
 +        let parked = drawable_parking::park_layer(
 +            &mut self.drawable_parking,
 +            &mut self.renderer,
 +            &self.instance_buffer_pool,
 +        );
-+        if parked {
-+            self.composited_groups.park_drawables();
-+        }
-+        if !was_parked && self.drawable_parking.is_occlusion_parked() {
-+            self.renderer.sprite_atlas().evict_all();
++        if finish_drawable_park(
++            parked,
++            self.drawable_parking.is_occlusion_parked(),
++            &mut self.composited_groups,
++            &self.renderer,
++        ) {
 +            self.force_render_after_unpark = true;
 +        }
 +    }
 +
 +    fn park_idle_drawables(&mut self) {
-+        let was_parked = self.drawable_parking.is_parked();
 +        let parked = drawable_parking::park_layer_idle(
 +            &mut self.drawable_parking,
 +            &mut self.renderer,
 +            &self.instance_buffer_pool,
 +        );
-+        if parked {
-+            self.composited_groups.park_drawables();
-+        }
-+        if !was_parked && self.drawable_parking.is_idle_parked() {
-+            self.renderer.sprite_atlas().evict_all();
-+            self.force_render_after_unpark = true;
-+        }
++        finish_drawable_park(parked, false, &mut self.composited_groups, &self.renderer);
 +    }
 +
 +    fn take_force_render_after_unpark(&mut self) -> bool {
@@ -45453,7 +45678,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      fn stop_display_link(&mut self) {
          match &mut self.frame_source {
              FrameSource::Metal(metal_frames) => {
-@@ -1006,8 +1235,8 @@ impl MacWindowState {
+@@ -1006,8 +1245,8 @@ impl MacWindowState {
  
      fn content_size(&self) -> Size<Pixels> {
          let NSSize { width, height } = self
@@ -45464,7 +45689,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              .map_or_default(|view| view.frame().size);
          size(px(width as f32), px(height as f32))
      }
-@@ -1052,6 +1281,8 @@ impl MacWindow {
+@@ -1052,6 +1291,8 @@ impl MacWindow {
              window_min_size,
              tabbing_identifier,
              use_display_p3,
@@ -45473,7 +45698,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              ..
          }: WindowParams,
          cursor_visible: Arc<AtomicBool>,
-@@ -1061,12 +1292,24 @@ impl MacWindow {
+@@ -1061,12 +1302,24 @@ impl MacWindow {
          marker: MainThreadMarker,
      ) -> Result<Self> {
          autoreleasepool(|_| unsafe {
@@ -45504,7 +45729,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
  
              let mut style_mask;
-@@ -1088,19 +1331,15 @@ impl MacWindow {
+@@ -1088,19 +1341,15 @@ impl MacWindow {
                  style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
              }
  
@@ -45528,7 +45753,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              };
  
              let display = display_id
-@@ -1133,36 +1372,47 @@ impl MacWindow {
+@@ -1133,36 +1382,47 @@ impl MacWindow {
                  ),
              );
  
@@ -45600,7 +45825,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              let state = Rc::new(Mutex::new(MacWindowState {
                  handle,
                  foreground_executor,
-@@ -1178,7 +1428,19 @@ impl MacWindow {
+@@ -1178,7 +1438,19 @@ impl MacWindow {
                      None => FrameSource::DisplayLink(None),
                  },
                  renderer,
@@ -45620,7 +45845,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  event_callback: None,
                  activate_callback: None,
                  visibility_callback: None,
-@@ -1199,11 +1461,12 @@ impl MacWindow {
+@@ -1199,11 +1471,12 @@ impl MacWindow {
                  native_titlebar_visible: true,
                  traffic_light_frames: None,
                  pre_fullscreen_traffic_light_frames: None,
@@ -45637,7 +45862,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  do_command_handled: None,
                  external_files_dragged: false,
                  first_mouse: false,
-@@ -1218,19 +1481,53 @@ impl MacWindow {
+@@ -1218,19 +1491,53 @@ impl MacWindow {
                  toggle_tab_bar_callback: None,
                  activated_least_once: false,
                  closed: Arc::new(AtomicBool::new(false)),
@@ -45698,7 +45923,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              (*native_view)
                  .class()
                  .instance_variable(WINDOW_STATE_IVAR)
-@@ -1238,26 +1535,30 @@ impl MacWindow {
+@@ -1238,26 +1545,30 @@ impl MacWindow {
                  .load_ptr::<*mut c_void>(&*native_view)
                  .write(Rc::into_raw(window.0.clone()).cast_mut().cast());
  
@@ -45746,7 +45971,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
  
              let _: () = msg_send![native_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
-@@ -1277,7 +1578,9 @@ impl MacWindow {
+@@ -1277,7 +1588,9 @@ impl MacWindow {
  
              let native_view: *mut AnyObject = msg_send![native_view, autorelease];
              let _: () = msg_send![content_view, addSubview: native_view];
@@ -45757,7 +45982,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
              let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
              let main_window: *mut AnyObject = msg_send![app, mainWindow];
-@@ -1288,6 +1591,7 @@ impl MacWindow {
+@@ -1288,6 +1601,7 @@ impl MacWindow {
              let tracking_view = &*native_view.cast::<NSView>();
  
              match kind {
@@ -45765,7 +45990,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  WindowKind::Normal | WindowKind::Floating => {
                      if kind == WindowKind::Floating {
                          // Let the window float keep above normal windows.
-@@ -1367,10 +1671,10 @@ impl MacWindow {
+@@ -1367,10 +1681,10 @@ impl MacWindow {
                  }
              }
  
@@ -45778,7 +46003,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
              }
  
-@@ -1378,7 +1682,9 @@ impl MacWindow {
+@@ -1378,7 +1692,9 @@ impl MacWindow {
              // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
              // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
              //  is different from the primary screen.
@@ -45789,7 +46014,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              {
                  let mut window_state = window.0.lock();
                  window_state.move_traffic_light();
-@@ -1389,6 +1695,210 @@ impl MacWindow {
+@@ -1389,6 +1705,210 @@ impl MacWindow {
          })
      }
  
@@ -46000,7 +46225,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      pub fn active_window() -> Option<AnyWindowHandle> {
          unsafe {
              let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-@@ -1397,12 +1907,7 @@ impl MacWindow {
+@@ -1397,12 +1917,7 @@ impl MacWindow {
                  return None;
              }
  
@@ -46014,7 +46239,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          }
      }
  
-@@ -1415,9 +1920,8 @@ impl MacWindow {
+@@ -1415,9 +1930,8 @@ impl MacWindow {
              let mut window_handles = Vec::new();
              for i in 0..count {
                  let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
@@ -46026,7 +46251,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  }
              }
  
-@@ -1456,30 +1960,83 @@ impl MacWindow {
+@@ -1456,30 +1970,83 @@ impl MacWindow {
  impl Drop for MacWindow {
      fn drop(&mut self) {
          let mut this = self.0.lock();
@@ -46124,7 +46349,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              .spawn(async move {
                  unsafe {
                      if let Some(parent) = sheet_parent {
-@@ -1538,36 +2095,34 @@ impl PlatformWindow for MacWindow {
+@@ -1538,36 +2105,34 @@ impl PlatformWindow for MacWindow {
      }
  
      fn merge_all_windows(&self) {
@@ -46141,6 +46366,18 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 -                .exec_async_f(native_window as *mut std::ffi::c_void, merge_windows_async);
 -        }
 -    }
+-
+-    fn move_tab_to_new_window(&self) {
+-        let native_window = self.0.lock().native_window;
+-        extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
+-            unsafe {
+-                let native_window = context as *mut AnyObject;
+-                let _: () =
+-                    msg_send![native_window, moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
+-                let _: () =
+-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+-            }
+-        }
 +        let this = self.0.lock();
 +        let window = this.native_window;
 +        let closed = this.closed.clone();
@@ -46153,22 +46390,11 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +            .detach();
 +    }
  
-     fn move_tab_to_new_window(&self) {
--        let native_window = self.0.lock().native_window;
--        extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
--            unsafe {
--                let native_window = context as *mut AnyObject;
--                let _: () =
--                    msg_send![native_window, moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
--                let _: () =
--                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
--            }
--        }
--
 -        unsafe {
 -            DispatchQueue::main()
 -                .exec_async_f(native_window as *mut std::ffi::c_void, move_tab_async);
 -        }
++    fn move_tab_to_new_window(&self) {
 +        let this = self.0.lock();
 +        let window = this.native_window;
 +        let closed = this.closed.clone();
@@ -46187,7 +46413,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  
      fn toggle_window_tab_overview(&self) {
-@@ -1723,8 +2278,11 @@ impl PlatformWindow for MacWindow {
+@@ -1723,8 +2288,11 @@ impl PlatformWindow for MacWindow {
  
      fn set_traffic_light_position(&self, position: Point<Pixels>) {
          let mut state = self.0.lock();
@@ -46201,7 +46427,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  
      fn scale_factor(&self) -> f32 {
-@@ -1746,12 +2304,9 @@ impl PlatformWindow for MacWindow {
+@@ -1746,12 +2314,9 @@ impl PlatformWindow for MacWindow {
      }
  
      fn mouse_position(&self) -> Point<Pixels> {
@@ -46217,7 +46443,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  
      fn modifiers(&self) -> Modifiers {
-@@ -1923,43 +2478,60 @@ impl PlatformWindow for MacWindow {
+@@ -1923,43 +2488,60 @@ impl PlatformWindow for MacWindow {
      fn set_app_id(&mut self, _app_id: &str) {}
  
      fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
@@ -46304,7 +46530,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
          }
      }
-@@ -1998,12 +2570,13 @@ impl PlatformWindow for MacWindow {
+@@ -1998,12 +2580,13 @@ impl PlatformWindow for MacWindow {
      fn show_character_palette(&self) {
          let this = self.0.lock();
          let window = this.native_window;
@@ -46320,7 +46546,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              })
              .detach();
      }
-@@ -2085,6 +2658,25 @@ impl PlatformWindow for MacWindow {
+@@ -2085,6 +2668,25 @@ impl PlatformWindow for MacWindow {
          self.0.as_ref().lock().request_frame_callback = Some(callback);
      }
  
@@ -46346,7 +46572,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
          self.0.as_ref().lock().event_callback = Some(callback);
      }
-@@ -2184,14 +2776,36 @@ impl PlatformWindow for MacWindow {
+@@ -2184,14 +2786,36 @@ impl PlatformWindow for MacWindow {
          self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
      }
  
@@ -46391,7 +46617,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  
      unsafe fn attach_native_view(
-@@ -2223,23 +2837,154 @@ impl PlatformWindow for MacWindow {
+@@ -2223,23 +2847,154 @@ impl PlatformWindow for MacWindow {
          self.0.lock().native_views.key_down_before_callback = Some(callback);
      }
  
@@ -46546,7 +46772,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
          self.0.lock().renderer.sprite_atlas().clone()
      }
-@@ -2265,6 +3010,7 @@ impl PlatformWindow for MacWindow {
+@@ -2265,6 +3020,7 @@ impl PlatformWindow for MacWindow {
              "occlusion_state_visible": window
                  .occlusionState()
                  .contains(NSWindowOcclusionState::Visible),
@@ -46554,7 +46780,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              "is_visible": window.isVisible(),
              "is_key_window": window.isKeyWindow(),
              "is_main_window": window.isMainWindow(),
-@@ -2284,8 +3030,23 @@ impl PlatformWindow for MacWindow {
+@@ -2284,8 +3040,24 @@ impl PlatformWindow for MacWindow {
              "renderer": {
                  "display_link_attached": state.renderer.is_display_link_attached(),
                  "presents_with_transaction": state.renderer.presents_with_transaction(),
@@ -46567,6 +46793,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +                "deferred_presents_superseded": state.deferred_presents.superseded(),
 +                "traffic_light_pending": state.traffic_light_requests.pending().is_some(),
 +                "traffic_light_stale_dropped": state.traffic_light_requests.stale_dropped(),
++                "sprite_atlas_live_bytes": state.renderer.sprite_atlas().live_bytes(),
                  "layer": layer,
              },
 +            "composited_groups": {
@@ -46578,7 +46805,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              "request_frame_callback_installed": state.request_frame_callback.is_some(),
              "last_reported_visibility": state
                  .last_visibility
-@@ -2400,17 +3161,19 @@ impl PlatformWindow for MacWindow {
+@@ -2400,17 +3172,19 @@ impl PlatformWindow for MacWindow {
      }
  
      fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
@@ -46603,7 +46830,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                  state.last_left_mouse_down_event.clone(),
              )
          };
-@@ -2436,60 +3199,60 @@ impl PlatformWindow for MacWindow {
+@@ -2436,60 +3210,60 @@ impl PlatformWindow for MacWindow {
                  NSSize::new(32., 32.),
              );
  
@@ -46717,7 +46944,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
  
              let count: NSUInteger = msg_send![dragging_items, count];
-@@ -2498,16 +3261,19 @@ impl PlatformWindow for MacWindow {
+@@ -2498,16 +3272,19 @@ impl PlatformWindow for MacWindow {
                  return false;
              }
  
@@ -46738,15 +46965,14 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
              log::debug!(
                  "start_external_drag completed: started={}, item_count={}",
-@@ -2522,46 +3288,210 @@ impl PlatformWindow for MacWindow {
+@@ -2522,46 +3299,210 @@ impl PlatformWindow for MacWindow {
          NSBeep()
      }
  
 -    #[cfg(any(test, feature = "test-support"))]
 -    fn render_to_image(&self, scene: &gpui::Scene) -> Result<RgbaImage> {
 +    fn render_to_image(&self, scene: &gpui::Scene, scale: f32) -> Result<image::RgbaImage> {
-         let mut this = self.0.lock();
--        this.renderer.render_to_image(scene)
++        let mut this = self.0.lock();
 +        let was_occlusion_parked = this.drawable_parking.is_occlusion_parked();
 +        let was_idle_parked = this.drawable_parking.is_idle_parked();
 +        this.unpark_drawables();
@@ -46764,7 +46990,8 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +        scene: &gpui::Scene,
 +        scale: f32,
 +    ) -> Result<image::Rgba32FImage> {
-+        let mut this = self.0.lock();
+         let mut this = self.0.lock();
+-        this.renderer.render_to_image(scene)
 +        let was_occlusion_parked = this.drawable_parking.is_occlusion_parked();
 +        let was_idle_parked = this.drawable_parking.is_idle_parked();
 +        this.unpark_drawables();
@@ -46874,7 +47101,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +                return;
 +            }
 +            lock.accesskit_adapter.clone()
-         };
++        };
 +        let Some(a11y) = a11y else {
 +            return;
 +        };
@@ -46900,7 +47127,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +            state.adapter.update_view_focus_state(focus)
 +        } else {
 +            None
-+        };
+         };
 +        drop(state);
          if let Some(events) = events {
              events.raise();
@@ -46971,7 +47198,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  struct A11yActivationHandler {
-@@ -2599,6 +3529,46 @@ impl rwh::HasDisplayHandle for MacWindow {
+@@ -2599,6 +3540,46 @@ impl rwh::HasDisplayHandle for MacWindow {
      }
  }
  
@@ -47018,15 +47245,18 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  fn get_scale_factor(native_window: *mut AnyObject) -> f32 {
      let factor = unsafe {
          let screen: *mut AnyObject = msg_send![native_window, screen];
-@@ -2655,6 +3625,45 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
+@@ -2655,10 +3636,49 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
      }
  }
  
+-unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
 +unsafe fn window_state_of(window: *mut AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
 +    if window.is_null() {
 +        return None;
 +    }
-+    unsafe {
+     unsafe {
+-        let raw = *object
+-            .class()
 +        if is_gpui_window(window) {
 +            window_state_if_set(&*window)
 +        } else {
@@ -47061,10 +47291,14 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    state.lock().renderer.stall_gpu_queue()
 +}
 +
- unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
-     unsafe {
-         let raw = *object
-@@ -2820,7 +3829,12 @@ extern "C" fn handle_key_equivalent(
++unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
++    unsafe {
++        let raw = *object
++            .class()
+             .instance_variable(WINDOW_STATE_IVAR)
+             .expect("GPUI window state ivar")
+             .load::<*mut c_void>(object);
+@@ -2820,7 +3840,12 @@ extern "C" fn handle_key_equivalent(
      if native_views::is_routing_key_equivalent(&unsafe { get_window_state(this) }) {
          return Bool::NO;
      }
@@ -47078,7 +47312,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
-@@ -2895,6 +3909,17 @@ unsafe fn is_ime_input_source_active() -> bool {
+@@ -2895,6 +3920,17 @@ unsafe fn is_ime_input_source_active() -> bool {
      }
  }
  
@@ -47096,7 +47330,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  extern "C" fn handle_key_event(
      this: &AnyObject,
      native_event: *mut AnyObject,
-@@ -2903,8 +3928,8 @@ extern "C" fn handle_key_event(
+@@ -2903,8 +3939,8 @@ extern "C" fn handle_key_event(
      let window_state = unsafe { get_window_state(this) };
      let mut lock = window_state.as_ref().lock();
  
@@ -47107,7 +47341,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
      let Some(event) = event else {
          return Bool::NO;
-@@ -2928,13 +3953,50 @@ extern "C" fn handle_key_event(
+@@ -2928,13 +3964,50 @@ extern "C" fn handle_key_event(
              // makes no distinction between these two types of events, so we need to ignore
              // the "key down" event if we've already just processed its "key equivalent" version.
              if key_equivalent {
@@ -47161,7 +47395,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              let is_composing =
                  with_input_handler(this, |input_handler| input_handler.marked_text_range())
                      .flatten()
-@@ -2970,6 +4032,9 @@ extern "C" fn handle_key_event(
+@@ -2970,6 +4043,9 @@ extern "C" fn handle_key_event(
                  })
                  .unwrap_or(false);
  
@@ -47171,7 +47405,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              if is_composing
                  || is_ime_printable_key
                  || (key_down_event.keystroke.key_char.is_none()
-@@ -2979,7 +4044,14 @@ extern "C" fn handle_key_event(
+@@ -2979,7 +4055,14 @@ extern "C" fn handle_key_event(
              {
                  {
                      let mut lock = window_state.as_ref().lock();
@@ -47187,7 +47421,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                      lock.do_command_handled.take();
                      drop(lock);
                  }
-@@ -2992,10 +4064,10 @@ extern "C" fn handle_key_event(
+@@ -2992,10 +4075,10 @@ extern "C" fn handle_key_event(
                          msg_send![input_context, handleEvent: native_event]
                      }
                  };
@@ -47200,7 +47434,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
                      return Bool::YES;
                  }
  
-@@ -3052,7 +4124,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+@@ -3052,7 +4135,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
      let window_state = unsafe { get_window_state(this) };
      let weak_window_state = Rc::downgrade(&window_state);
      let mut lock = window_state.as_ref().lock();
@@ -47209,7 +47443,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
      match native_event_type {
          NSEventType::LeftMouseDown => {
-@@ -3065,7 +4137,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+@@ -3065,7 +4148,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
          }
          _ => {}
      }
@@ -47218,20 +47452,15 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
      if let Some(mut event) = event {
          // AppKit unhides the cursor on the next mouse movement; mirror that here.
-@@ -3196,23 +4268,15 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
-                 lock.previous_modifiers_changed_event = Some(event.clone());
-             }
+@@ -3199,20 +4282,12 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+             _ => {}
+         }
  
--            _ => {}
--        }
--
 -        if let Some(mut callback) = lock.event_callback.take() {
 -            drop(lock);
 -            callback(event);
 -            window_state.lock().event_callback = Some(callback);
-+            _ => {}
-         }
-+
+-        }
 +        gesture_present::dispatch_event(&window_state, lock, native_event, event);
      }
  }
@@ -47246,7 +47475,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          WindowVisibility::Visible
      } else {
          WindowVisibility::Hidden
-@@ -3254,22 +4318,51 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
+@@ -3254,22 +4329,51 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
  extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
      let window_state = unsafe { get_window_state(this) };
      let mut lock = window_state.lock();
@@ -47305,7 +47534,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
      let window_state = unsafe { get_window_state(this) };
      window_state.as_ref().lock().move_traffic_light();
-@@ -3363,7 +4456,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
+@@ -3363,7 +4467,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
          }
      }
  
@@ -47314,7 +47543,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
      if let Some(mut callback) = lock.resize_callback.take() {
          let content_size = lock.content_size();
-@@ -3377,7 +4470,17 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
+@@ -3377,7 +4481,17 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
  extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
      let window_state = unsafe { get_window_state(this) };
      let mut lock = window_state.as_ref().lock();
@@ -47333,7 +47562,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      drop(lock);
      update_window_scale_factor(&window_state);
      report_display_change(&window_state);
-@@ -3429,28 +4532,22 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
+@@ -3429,44 +4543,42 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
      }
  
      let executor = lock.foreground_executor.clone();
@@ -47372,7 +47601,15 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
          if lock.activated_least_once {
              if let Some(mut callback) = lock.request_frame_callback.take() {
-@@ -3464,9 +4561,11 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
+                 lock.renderer.set_presents_with_transaction(true);
+                 lock.stop_display_link();
++                let force_render = lock.take_force_render_after_unpark();
+                 drop(lock);
+                 callback(RequestFrameOptions {
+                     signal_at,
+                     signal_source: FrameRequestSource::NativeCallback,
++                    force_render,
+                     ..Default::default()
                  });
  
                  let mut lock = window_state.lock();
@@ -47387,7 +47624,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              }
          } else {
              lock.activated_least_once = true;
-@@ -3476,6 +4575,9 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
+@@ -3476,6 +4588,9 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
      executor
          .spawn(async move {
              let mut lock = window_state.as_ref().lock();
@@ -47397,7 +47634,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              if is_active {
                  lock.move_traffic_light();
              }
-@@ -3508,6 +4610,9 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
+@@ -3508,6 +4623,9 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
              let window_state = get_window_state(this);
              let mut lock = window_state.as_ref().lock();
              lock.closed.store(true, Ordering::Release);
@@ -47407,7 +47644,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              (
                  lock.close_callback.take(),
                  lock.simple_fullscreen_state.take(),
-@@ -3564,7 +4669,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
+@@ -3564,7 +4682,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
  
      let scale_factor = lock.scale_factor();
      let drawable_size = new_size.to_device_pixels(scale_factor);
@@ -47416,7 +47653,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  
      if let Some(mut callback) = lock.resize_callback.take() {
          let content_size = lock.content_size();
-@@ -3575,21 +4680,39 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
+@@ -3575,21 +4693,41 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
      };
  }
  
@@ -47440,12 +47677,14 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +        lock.in_display_layer = true;
          lock.renderer.set_presents_with_transaction(true);
          lock.stop_display_link();
++        let force_render = lock.take_force_render_after_unpark();
          drop(lock);
 +        let _guard = DisplayLayerGuard(&window_state);
          callback(RequestFrameOptions {
              signal_at,
              signal_source: FrameRequestSource::NativeCallback,
 +            require_presentation: requested,
++            force_render,
              ..Default::default()
          });
  
@@ -47456,7 +47695,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          lock.request_frame_callback = Some(callback);
          lock.renderer.set_presents_with_transaction(false);
          lock.start_display_link(&window_state);
-@@ -3598,12 +4721,212 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+@@ -3598,12 +4736,216 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
      }
  }
  
@@ -47663,13 +47902,17 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    if lock.closed.load(Ordering::Acquire) {
 +        return;
 +    }
++
++    if lock.keeps_drawables_parked() {
++        return;
++    }
  
      if let Some(mut callback) = lock.request_frame_callback.take() {
 +        let requested = lock.commit_request.take();
          let signal = match &lock.frame_source {
              FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
              _ => None,
-@@ -3612,10 +4935,13 @@ extern "C" fn step(view: *mut c_void) {
+@@ -3612,10 +4954,13 @@ extern "C" fn step(view: *mut c_void) {
              (None, FrameRequestSource::NativeCallback),
              |(at, source)| (Some(at), source),
          );
@@ -47683,7 +47926,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
              ..Default::default()
          });
          window_state.lock().request_frame_callback = Some(callback);
-@@ -3623,34 +4949,139 @@ extern "C" fn step(view: *mut c_void) {
+@@ -3623,34 +4968,138 @@ extern "C" fn step(view: *mut c_void) {
      }
  }
  
@@ -47793,12 +48036,12 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      callback(RequestFrameOptions {
          signal_at,
          signal_source: FrameRequestSource::NativeCallback,
+-        ..Default::default()
 +        require_presentation: requested,
 +        force_render,
 +        target_presented_at: crate::display_link::host_time_instant(
 +            update.targetPresentationTimestamp(),
 +        ),
-         ..Default::default()
      });
      let mut lock = window_state.lock();
 +    lock.in_frame_callback = false;
@@ -47827,7 +48070,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      native_views::check_pointer_after_frame(window_state);
  }
  
-@@ -3803,25 +5234,86 @@ extern "C" fn attributed_substring_for_proposed_range(
+@@ -3803,25 +5252,86 @@ extern "C" fn attributed_substring_for_proposed_range(
      .unwrap_or(ptr::null_mut::<AnyObject>())
  }
  
@@ -47882,7 +48125,8 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    event: usize,
 +    asked_input_method: bool,
 +}
-+
+ 
+-    state.as_ref().lock().event_callback = event_callback;
 +#[derive(Debug, Default, PartialEq)]
 +enum DoCommandKeystroke {
 +    #[default]
@@ -47892,8 +48136,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
 +    LeftToCommands,
 +    Composing,
 +}
- 
--    state.as_ref().lock().event_callback = event_callback;
++
 +fn resolve_do_command(
 +    selector: &str,
 +    keystroke: DoCommandKeystroke,
@@ -47929,7 +48172,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
-@@ -3837,9 +5329,20 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
+@@ -3837,9 +5347,20 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
              state.lock().appearance_changed_callback = Some(callback);
          }
  
@@ -47953,7 +48196,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
      }
  }
  
-@@ -3888,7 +5391,13 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
+@@ -3888,7 +5409,13 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
  
  fn is_drag_from_this_window(this: &AnyObject, dragging_info: *mut AnyObject) -> bool {
      let source: *mut AnyObject = unsafe { msg_send![dragging_info, draggingSource] };
@@ -47967,7 +48210,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  extern "C" fn dragging_entered(
-@@ -3899,8 +5408,16 @@ extern "C" fn dragging_entered(
+@@ -3899,8 +5426,16 @@ extern "C" fn dragging_entered(
      let is_source_window = is_drag_from_this_window(this, dragging_info);
      let window_state = unsafe { get_window_state(this) };
      let position = drag_event_position(&window_state, dragging_info);
@@ -47986,7 +48229,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          && send_file_drop_event(window_state, event)
      {
          if is_source_window {
-@@ -3945,70 +5462,38 @@ extern "C" fn perform_drag_operation(
+@@ -3945,70 +5480,38 @@ extern "C" fn perform_drag_operation(
      send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
  }
  
@@ -48080,7 +48323,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  fn synthetic_drag_button_is_pressed(button: Option<MouseButton>, pressed: NSUInteger) -> bool {
-@@ -4060,7 +5545,7 @@ fn send_file_drop_event(
+@@ -4060,7 +5563,7 @@ fn send_file_drop_event(
      file_drop_event: FileDropEvent,
  ) -> bool {
      let external_files_dragged = match file_drop_event {
@@ -48089,7 +48332,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
          FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
          _ => None,
      };
-@@ -4085,7 +5570,7 @@ fn drag_event_position(
+@@ -4085,7 +5588,7 @@ fn drag_event_position(
      dragging_info: *mut AnyObject,
  ) -> Point<Pixels> {
      let drag_location: NSPoint = unsafe { msg_send![dragging_info, draggingLocation] };
@@ -48098,7 +48341,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  }
  
  fn with_input_handler<F, R>(window: &AnyObject, f: F) -> Option<R>
-@@ -4104,6 +5589,14 @@ where
+@@ -4104,6 +5607,14 @@ where
      }
  }
  
@@ -48113,7 +48356,7 @@ index 2601fc55ee14367935a091d77833540d25156e4e..30a47c03873f4db14730223827746fef
  fn display_id_for_screen(screen: *mut AnyObject) -> Option<CGDirectDisplayID> {
      if screen.is_null() {
          return None;
-@@ -4293,6 +5786,168 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
+@@ -4293,6 +5804,168 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -49473,10 +49716,10 @@ index 0000000000000000000000000000000000000000..b091bd320f0a6964ae62316cc6d97159
 +}
 diff --git a/third_party/gpui/gpui_macos/src/window/composited_groups.rs b/third_party/gpui/gpui_macos/src/window/composited_groups.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..945fbbaad99e866601d3cc64d46583f03c8f636b
+index 0000000000000000000000000000000000000000..4381ef511d4ac04fb517c7b54fff54fd89e81269
 --- /dev/null
 +++ b/third_party/gpui/gpui_macos/src/window/composited_groups.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,644 @@
 +use super::liquid_glass::transparent_class;
 +use gpui::{Bounds, CompositedGroup, DevicePixels, ScaledPixels, Scene, Size};
 +use gpui_apple::metal_renderer::DrawablesInUse;
@@ -49913,13 +50156,78 @@ index 0000000000000000000000000000000000000000..945fbbaad99e866601d3cc64d46583f0
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
-+    use gpui::{point, size};
++    use crate::window::finish_drawable_park;
++    use gpui::{PlatformAtlas, point, size};
 +
 +    fn scaled(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
 +        Bounds {
 +            origin: point(ScaledPixels(x), ScaledPixels(y)),
 +            size: size(ScaledPixels(width), ScaledPixels(height)),
 +        }
++    }
++
++    #[test]
++    fn idle_parking_shrinks_group_drawables_but_only_occlusion_evicts_the_atlas() {
++        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
++            return;
++        };
++        let mut renderer = crate::renderer::new_renderer(Default::default(), false, false, false)
++            .expect("a Metal renderer");
++        renderer.update_drawable_size(size(DevicePixels(400), DevicePixels(300)));
++        let window = size(DevicePixels(400), DevicePixels(300));
++        let group = CompositedGroup {
++            index: 0,
++            key: 7,
++            bounds: scaled(20., 20., 200., 100.),
++            alpha: 0.5,
++            effects: vec![7],
++        };
++        let mut composited = CompositedHost::default();
++        let like = renderer.layer().expect("a layer");
++        composited.layers_for(std::slice::from_ref(&group), like, 1., window);
++        assert_eq!(composited.layers.len(), 1);
++        assert_ne!(
++            composited.layers[0].layer.drawableSize(),
++            NSSize::new(1., 1.)
++        );
++
++        let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
++            image_id: gpui::ImageId(77),
++            frame_index: 0,
++            half_float: false,
++        });
++        let tile_size = size(DevicePixels(16), DevicePixels(16));
++        renderer
++            .sprite_atlas()
++            .get_or_insert_with(key.clone(), &mut || {
++                Ok(Some((
++                    tile_size,
++                    std::borrow::Cow::Owned(vec![0; 16 * 16 * 4]),
++                )))
++            })
++            .expect("insert atlas tile");
++        assert!(renderer.sprite_atlas().contains(&key));
++
++        assert!(!finish_drawable_park(
++            true,
++            false,
++            &mut composited,
++            &renderer,
++        ));
++        assert!(renderer.sprite_atlas().contains(&key));
++        assert_eq!(
++            composited.layers[0].layer.drawableSize(),
++            NSSize::new(1., 1.)
++        );
++
++        assert!(finish_drawable_park(
++            false,
++            true,
++            &mut composited,
++            &renderer,
++        ));
++        assert!(!renderer.sprite_atlas().contains(&key));
++        drop(device);
 +    }
 +
 +    #[test]
@@ -50058,10 +50366,10 @@ index 0000000000000000000000000000000000000000..945fbbaad99e866601d3cc64d46583f0
 +}
 diff --git a/third_party/gpui/gpui_macos/src/window/deferred_presents.rs b/third_party/gpui/gpui_macos/src/window/deferred_presents.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d2368057e0bd3b6cff515e3216fbfa68c1cbeb4
+index 0000000000000000000000000000000000000000..275bcfbcb272569595aceaf746034e4aa5bc7c6e
 --- /dev/null
 +++ b/third_party/gpui/gpui_macos/src/window/deferred_presents.rs
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,449 @@
 +use super::{FrameSource, MacWindowState, frame_drawable, gesture_present, native_views};
 +use crate::renderer::{DeferredPresent, DeferredPresentReady};
 +use dispatch2::{
@@ -50309,10 +50617,12 @@ index 0000000000000000000000000000000000000000..2d2368057e0bd3b6cff515e3216fbfa6
 +                if let Some(window_state) = weak.upgrade() {
 +                    let mut lock = window_state.lock();
 +                    if let Some(mut callback) = lock.request_frame_callback.take() {
++                        let force_render = lock.take_force_render_after_unpark();
 +                        drop(lock);
 +                        callback(gpui::RequestFrameOptions {
 +                            require_presentation: true,
 +                            signal_source: gpui::FrameRequestSource::NativeCallback,
++                            force_render,
 +                            ..Default::default()
 +                        });
 +                        window_state.lock().request_frame_callback = Some(callback);
@@ -52184,10 +52494,10 @@ index 0000000000000000000000000000000000000000..ed153ad3ffe46d741e9b6f95c025f70b
 +}
 diff --git a/third_party/gpui/gpui_macos/src/window/gesture_present.rs b/third_party/gpui/gpui_macos/src/window/gesture_present.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..103fca13c9da15bf9f429adb0571f3ed4fb56895
+index 0000000000000000000000000000000000000000..fc19b9f6143d47ba614c38ec9d6e86b2b433759b
 --- /dev/null
 +++ b/third_party/gpui/gpui_macos/src/window/gesture_present.rs
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,240 @@
 +//! Presents a window synchronously while a trackpad gesture moves it.
 +//!
 +//! A `CAMetalDisplayLink` frame reaches the display several refreshes after
@@ -52355,11 +52665,13 @@ index 0000000000000000000000000000000000000000..103fca13c9da15bf9f429adb0571f3ed
 +    lock.last_present_deferred = false;
 +    lock.renderer.set_display_link_attached(true);
 +    lock.renderer.set_frame_drawable(Some(drawable));
++    let force_render = lock.take_force_render_after_unpark();
 +    drop(lock);
 +    frame_drawable::in_transaction(|| {
 +        callback(RequestFrameOptions {
 +            signal_at,
 +            signal_source: FrameRequestSource::NativeCallback,
++            force_render,
 +            ..Default::default()
 +        })
 +    });

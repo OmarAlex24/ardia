@@ -434,13 +434,78 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, size};
+    use crate::window::finish_drawable_park;
+    use gpui::{PlatformAtlas, point, size};
 
     fn scaled(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(y)),
             size: size(ScaledPixels(width), ScaledPixels(height)),
         }
+    }
+
+    #[test]
+    fn idle_parking_shrinks_group_drawables_but_only_occlusion_evicts_the_atlas() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let mut renderer = crate::renderer::new_renderer(Default::default(), false, false, false)
+            .expect("a Metal renderer");
+        renderer.update_drawable_size(size(DevicePixels(400), DevicePixels(300)));
+        let window = size(DevicePixels(400), DevicePixels(300));
+        let group = CompositedGroup {
+            index: 0,
+            key: 7,
+            bounds: scaled(20., 20., 200., 100.),
+            alpha: 0.5,
+            effects: vec![7],
+        };
+        let mut composited = CompositedHost::default();
+        let like = renderer.layer().expect("a layer");
+        composited.layers_for(std::slice::from_ref(&group), like, 1., window);
+        assert_eq!(composited.layers.len(), 1);
+        assert_ne!(
+            composited.layers[0].layer.drawableSize(),
+            NSSize::new(1., 1.)
+        );
+
+        let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(77),
+            frame_index: 0,
+            half_float: false,
+        });
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((
+                    tile_size,
+                    std::borrow::Cow::Owned(vec![0; 16 * 16 * 4]),
+                )))
+            })
+            .expect("insert atlas tile");
+        assert!(renderer.sprite_atlas().contains(&key));
+
+        assert!(!finish_drawable_park(
+            true,
+            false,
+            &mut composited,
+            &renderer,
+        ));
+        assert!(renderer.sprite_atlas().contains(&key));
+        assert_eq!(
+            composited.layers[0].layer.drawableSize(),
+            NSSize::new(1., 1.)
+        );
+
+        assert!(finish_drawable_park(
+            false,
+            true,
+            &mut composited,
+            &renderer,
+        ));
+        assert!(!renderer.sprite_atlas().contains(&key));
+        drop(device);
     }
 
     #[test]

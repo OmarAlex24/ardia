@@ -759,6 +759,23 @@ struct MacWindowState {
     deferred_present_delivery: Option<deferred_presents::DeferredPresentDelivery>,
 }
 
+fn finish_drawable_park(
+    parked: bool,
+    occlusion_parked: bool,
+    composited_groups: &mut composited_groups::CompositedHost,
+    renderer: &renderer::Renderer,
+) -> bool {
+    if parked {
+        composited_groups.park_drawables();
+    }
+    let atlas = renderer.sprite_atlas();
+    if occlusion_parked && atlas.live_bytes() > 0 {
+        atlas.evict_all();
+        return true;
+    }
+    false
+}
+
 impl MacWindowState {
     fn unpainted_base(&self) -> f32 {
         if self.background_appearance == WindowBackgroundAppearance::Opaque {
@@ -1069,35 +1086,28 @@ impl MacWindowState {
     }
 
     fn park_drawables(&mut self) {
-        let was_parked = self.drawable_parking.is_parked();
         let parked = drawable_parking::park_layer(
             &mut self.drawable_parking,
             &mut self.renderer,
             &self.instance_buffer_pool,
         );
-        if parked {
-            self.composited_groups.park_drawables();
-        }
-        if !was_parked && self.drawable_parking.is_occlusion_parked() {
-            self.renderer.sprite_atlas().evict_all();
+        if finish_drawable_park(
+            parked,
+            self.drawable_parking.is_occlusion_parked(),
+            &mut self.composited_groups,
+            &self.renderer,
+        ) {
             self.force_render_after_unpark = true;
         }
     }
 
     fn park_idle_drawables(&mut self) {
-        let was_parked = self.drawable_parking.is_parked();
         let parked = drawable_parking::park_layer_idle(
             &mut self.drawable_parking,
             &mut self.renderer,
             &self.instance_buffer_pool,
         );
-        if parked {
-            self.composited_groups.park_drawables();
-        }
-        if !was_parked && self.drawable_parking.is_idle_parked() {
-            self.renderer.sprite_atlas().evict_all();
-            self.force_render_after_unpark = true;
-        }
+        finish_drawable_park(parked, false, &mut self.composited_groups, &self.renderer);
     }
 
     fn take_force_render_after_unpark(&mut self) -> bool {
@@ -3039,6 +3049,7 @@ impl PlatformWindow for MacWindow {
                 "deferred_presents_superseded": state.deferred_presents.superseded(),
                 "traffic_light_pending": state.traffic_light_requests.pending().is_some(),
                 "traffic_light_stale_dropped": state.traffic_light_requests.stale_dropped(),
+                "sprite_atlas_live_bytes": state.renderer.sprite_atlas().live_bytes(),
                 "layer": layer,
             },
             "composited_groups": {
@@ -4553,10 +4564,12 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
             if let Some(mut callback) = lock.request_frame_callback.take() {
                 lock.renderer.set_presents_with_transaction(true);
                 lock.stop_display_link();
+                let force_render = lock.take_force_render_after_unpark();
                 drop(lock);
                 callback(RequestFrameOptions {
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
+                    force_render,
                     ..Default::default()
                 });
 
@@ -4700,12 +4713,14 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         lock.in_display_layer = true;
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
+        let force_render = lock.take_force_render_after_unpark();
         drop(lock);
         let _guard = DisplayLayerGuard(&window_state);
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             require_presentation: requested,
+            force_render,
             ..Default::default()
         });
 
@@ -4925,6 +4940,10 @@ extern "C" fn step(view: *mut c_void) {
         return;
     }
 
+    if lock.keeps_drawables_parked() {
+        return;
+    }
+
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let requested = lock.commit_request.take();
         let signal = match &lock.frame_source {
@@ -5060,7 +5079,6 @@ fn metal_frame(
         target_presented_at: crate::display_link::host_time_instant(
             update.targetPresentationTimestamp(),
         ),
-        ..Default::default()
     });
     let mut lock = window_state.lock();
     lock.in_frame_callback = false;

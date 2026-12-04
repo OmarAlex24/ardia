@@ -245,10 +245,12 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
                 if let Some(window_state) = weak.upgrade() {
                     let mut lock = window_state.lock();
                     if let Some(mut callback) = lock.request_frame_callback.take() {
+                        let force_render = lock.take_force_render_after_unpark();
                         drop(lock);
                         callback(gpui::RequestFrameOptions {
                             require_presentation: true,
                             signal_source: gpui::FrameRequestSource::NativeCallback,
+                            force_render,
                             ..Default::default()
                         });
                         window_state.lock().request_frame_callback = Some(callback);
