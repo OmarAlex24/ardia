@@ -5,10 +5,12 @@ pub const BACKGROUND_ENV: &str = "ARDIA_BACKGROUND";
 pub const DATA_DIR_ENV: &str = "ARDIA_DATA_DIR";
 pub const REMOTE_DEBUGGING_PORT_ENV: &str = "ARDIA_REMOTE_DEBUGGING_PORT";
 pub const INSTANCE_ENV: &str = "ARDIA_INSTANCE";
+pub const MEMORY_TUNING_ENV: &str = "ARDIA_MEMORY_TUNING";
 
 const DISABLED_FEATURES: &str = "MacAppCodeSignClone,DevToolsAcceptDebuggingConnections,AutofillAiWalletPrivatePasses,SettingsGlowupJourneys,AsyncLiveResize";
 const ENABLED_FEATURES: &str = "WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,MacOcclusionForceShutoff,\
 ImprovedStartupBestEffortDelay:StartupDelayStopOnLoadingTimedOut/true,CPUMeasurementInFreezingPolicy:freezing_visible_protection_time/0s";
+const TUNED_FEATURES: &str = "HoldCompositorWhileOccluded:hold_for/60s,ReclaimPrepaintTilesWhenIdle,ReclaimOldPrepaintTiles,EvictionUnlocksResources,BackForwardCacheSize:cache_size/1/foreground_cache_size/1,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180,KillSpareRenderOnMemoryPressure";
 pub const UNFOCUSED_FULL_SCREEN_REFUSAL: &str = "SuppressFullscreenFromUnfocusedView";
 const AUTO_ACCEPT_PREFIXES: &[&str] = &[
     "auto-accept-",
@@ -30,6 +32,7 @@ pub struct LaunchOptions {
     pub remote_debugging_port: Option<u16>,
     pub page_full_screen_without_key_window: bool,
     pub test_hooks: bool,
+    pub memory_tuning: bool,
     pub extra_switches: Vec<String>,
     pub passthrough: Vec<String>,
 }
@@ -53,6 +56,25 @@ pub fn is_background() -> bool {
     std::env::var(BACKGROUND_ENV).is_ok_and(|value| value == "1")
 }
 
+fn memory_tuning_enabled() -> bool {
+    memory_tuning_enabled_for(std::env::var(MEMORY_TUNING_ENV).ok().as_deref())
+}
+
+fn memory_tuning_enabled_for(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some("0" | "off" | "false" | "default")
+    )
+}
+
+fn add_memory_tuning_args(args: &mut Vec<String>, tuning: bool) {
+    if tuning {
+        args.push(format!("--enable-features={TUNED_FEATURES}"));
+        args.push("--force-gpu-mem-discardable-limit-mb=128".into());
+    }
+    args.push("--js-flags=--no-memory-reducer".into());
+}
+
 impl LaunchOptions {
     pub fn new(user_data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -66,6 +88,7 @@ impl LaunchOptions {
             remote_debugging_port: None,
             page_full_screen_without_key_window: false,
             test_hooks: false,
+            memory_tuning: memory_tuning_enabled(),
             extra_switches: Vec::new(),
             passthrough: Vec::new(),
         }
@@ -105,8 +128,8 @@ impl LaunchOptions {
             format!("--enable-features={ENABLED_FEATURES}"),
             self.unfocused_full_screen_switch(),
             "--profile-directory=Default".into(),
-            "--js-flags=--no-memory-reducer".into(),
         ];
+        add_memory_tuning_args(&mut args, self.memory_tuning);
         if self.mock_keychain {
             args.push("--use-mock-keychain".into());
         }
@@ -534,6 +557,60 @@ mod tests {
             .flat_map(|list| list.split(','))
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn memory_tuning_is_on_unless_the_environment_asks_for_the_previous_baseline() {
+        for tuned in [None, Some(""), Some("1"), Some("on"), Some("tuned")] {
+            assert!(memory_tuning_enabled_for(tuned), "{tuned:?}");
+        }
+        for baseline in [Some("0"), Some("off"), Some("false"), Some("default")] {
+            assert!(!memory_tuning_enabled_for(baseline), "{baseline:?}");
+        }
+    }
+
+    #[test]
+    fn tuned_launch_carries_only_verified_memory_bounds() {
+        let mut launch = hidden_test_launch();
+        launch.memory_tuning = true;
+        let args = launch.to_args();
+        let enabled = enabled_features(&args);
+        for entry in [
+            "HoldCompositorWhileOccluded:hold_for/60s",
+            "ReclaimPrepaintTilesWhenIdle",
+            "ReclaimOldPrepaintTiles",
+            "EvictionUnlocksResources",
+            "BackForwardCacheSize:cache_size/1/foreground_cache_size/1",
+            "BackForwardCacheTimeToLiveControl:time_to_live_seconds/180",
+            "KillSpareRenderOnMemoryPressure",
+        ] {
+            assert!(enabled.contains(&entry.to_owned()), "{entry}: {args:?}");
+        }
+        assert!(args.contains(&"--force-gpu-mem-discardable-limit-mb=128".to_owned()));
+        assert!(args.contains(&"--js-flags=--no-memory-reducer".to_owned()));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("memory-reducer-gc-count"))
+        );
+        for built_in in TUNED_FEATURES.split(',') {
+            assert!(well_formed_enable_entry(built_in), "{built_in}");
+        }
+    }
+
+    #[test]
+    fn the_previous_baseline_keeps_v8s_memory_reducer_off_without_the_new_bounds() {
+        let mut launch = hidden_test_launch();
+        launch.memory_tuning = false;
+        let args = launch.to_args();
+        assert!(args.contains(&"--js-flags=--no-memory-reducer".to_owned()));
+        assert!(!args.contains(&"--force-gpu-mem-discardable-limit-mb=128".to_owned()));
+        for entry in TUNED_FEATURES.split(',') {
+            assert!(
+                !enabled_features(&args).contains(&entry.to_owned()),
+                "{entry}"
+            );
+        }
     }
 
     #[test]
