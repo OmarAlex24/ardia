@@ -145,7 +145,7 @@ export function startTabLifecycle() {
         setTimeout(() => {
           const sys = currentSystem();
           if (sys) reloadRecentTabs(sys);
-        }, 3000);
+        }, 10000);
       },
       () => {},
     );

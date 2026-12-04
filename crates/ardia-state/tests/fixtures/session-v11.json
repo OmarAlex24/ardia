@@ -821,7 +821,7 @@
   "sidebarTextContrast": "auto",
   "sidebarTextSize": "default",
   "sidebarWidth": 233.3046875,
-  "sleepUnusedTabsAfter": "never",
+  "sleepUnusedTabsAfter": "1h",
   "spacesFollowAppearance": true,
   "splitLinkModifier": "altShift",
   "strikeSleepingTabs": false,
@@ -836,7 +836,7 @@
   "tidyTabs": false,
   "topAppFolders": true,
   "undoReopensClosedTab": false,
-  "unloadProfilesAfter": "never",
+  "unloadProfilesAfter": "1h",
   "unreadHiddenSites": [],
   "videoUpscaling": true,
   "warnBeforeClosingLastTab": true,
@@ -889,7 +889,9 @@
   "inferred": [
    "hideToolbarWhileScrolling:offByDefault",
    "cmdClickCreatesTabGroup:offByDefault",
-   "tabSwitcherOrder:fromShortcuts"
+   "tabSwitcherOrder:fromShortcuts",
+   "unloadProfilesAfter:oneHourByDefault",
+   "sleepUnusedTabsAfter:oneHourByDefault"
   ]
  },
  "splits": [],

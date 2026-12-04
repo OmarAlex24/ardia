@@ -10,8 +10,23 @@ const store = () => useBrowser.getState();
 export function reloadRecentTabs(sys: SystemState) {
   const gb = sys.physicalMemory / 2 ** 30;
   const busy = sys.onBattery || sys.lowPowerMode || sys.memoryPressure !== "normal";
-  const count = busy ? 0 : gb >= 32 ? 4 : gb >= 16 ? 3 : gb >= 8 ? 1 : 0;
   const s = store();
+  const settings = s.settings;
+  const count = busy
+    ? 0
+    : !settings.memorySaver
+      ? gb >= 16
+        ? 1
+        : 0
+      : settings.memorySaverMode === "moderate"
+        ? gb >= 32
+          ? 2
+          : gb >= 16
+            ? 1
+            : 0
+        : settings.memorySaverMode === "balanced" && gb >= 24
+          ? 1
+          : 0;
   const shown = shownTabIds(s);
   const since = Date.now() - 24 * 60 * 60_000;
   const ids = Object.values(s.tabs)
@@ -25,7 +40,7 @@ export function reloadRecentTabs(sys: SystemState) {
       const now = store();
       const t = now.tabs[id];
       if (t && restoredLazily(t) && !holderOf(now, id)) now.updateTab(id, { page: wokenPage(t) });
-    }, 2000 * (i + 1)),
+    }, 5000 * (i + 1)),
   );
   return ids;
 }

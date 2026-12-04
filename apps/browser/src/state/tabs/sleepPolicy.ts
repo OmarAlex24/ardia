@@ -48,9 +48,9 @@ export const SLEEPS_PER_TICK = 4;
 
 const GIB = 2 ** 30;
 const MODES: Record<SleepMode, { floor: number; ceiling: number; perGib: number; hiddenMs: number }> = {
-  moderate: { floor: 20, ceiling: 48, perGib: 2, hiddenMs: 120 * MINUTE },
-  balanced: { floor: 10, ceiling: 24, perGib: 1, hiddenMs: 60 * MINUTE },
-  maximum: { floor: 5, ceiling: 12, perGib: 0.5, hiddenMs: 30 * MINUTE },
+  moderate: { floor: 8, ceiling: 24, perGib: 0.5, hiddenMs: 60 * MINUTE },
+  balanced: { floor: 4, ceiling: 12, perGib: 0.25, hiddenMs: 30 * MINUTE },
+  maximum: { floor: 2, ceiling: 6, perGib: 0.125, hiddenMs: 10 * MINUTE },
 };
 const UNDER_PRESSURE: Record<Exclude<MemoryPressure, "normal">, { hiddenMs: number; everyMs: number }> = {
   warning: { hiddenMs: 5 * MINUTE, everyMs: 15_000 },

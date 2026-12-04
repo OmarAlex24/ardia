@@ -30,9 +30,9 @@ string_enum!(SelectedTopApp { Ring = "ring", Fill = "fill", Outline = "outline" 
 string_enum!(InterfaceStyle { Glass = "glass", Classic = "classic" } default Glass);
 string_enum!(WindowButtons { Native = "native", TrafficLights = "trafficLights", Hidden = "hidden" } default Native);
 string_enum!(BatterySaverWhen { LowBattery = "lowBattery", Unplugged = "unplugged", Never = "never" } default LowBattery);
-string_enum!(UnloadProfilesAfter { Never = "never", FiveMinutes = "5m", FifteenMinutes = "15m", OneHour = "1h", TwoHours = "2h" } default Never);
+string_enum!(UnloadProfilesAfter { Never = "never", FiveMinutes = "5m", FifteenMinutes = "15m", OneHour = "1h", TwoHours = "2h" } default OneHour);
 string_enum!(MemorySaverMode { Moderate = "moderate", Balanced = "balanced", Maximum = "maximum" } default Balanced);
-string_enum!(SleepUnusedTabsAfter { Never = "never", OneHour = "1h", FourHours = "4h", TwelveHours = "12h", OneDay = "24h" } default Never);
+string_enum!(SleepUnusedTabsAfter { Never = "never", OneHour = "1h", FourHours = "4h", TwelveHours = "12h", OneDay = "24h" } default OneHour);
 string_enum!(BookmarksBar { Always = "always", NewTab = "newTab", Never = "never" } default Never);
 string_enum!(Appearance { Auto = "auto", Light = "light", Dark = "dark" } default Auto);
 string_enum!(PageScrollBars { System = "system", Thin = "thin" } default System);
@@ -395,11 +395,11 @@ settings! {
     strike_sleeping_tabs: "strikeSleepingTabs" => bool = false, any, true;
     warn_before_closing_tab_group: "warnBeforeClosingTabGroup" => bool = true, any, true;
     battery_saver_when: "batterySaverWhen" => BatterySaverWhen = BatterySaverWhen::LowBattery, any, false;
-    unload_profiles_after: "unloadProfilesAfter" => UnloadProfilesAfter = UnloadProfilesAfter::Never, any, false;
+    unload_profiles_after: "unloadProfilesAfter" => UnloadProfilesAfter = UnloadProfilesAfter::OneHour, any, false;
     memory_saver: "memorySaver" => bool = true, any, false;
     busy_tab_warnings: "busyTabWarnings" => bool = true, any, false;
     memory_saver_mode: "memorySaverMode" => MemorySaverMode = MemorySaverMode::Balanced, any, false;
-    sleep_unused_tabs_after: "sleepUnusedTabsAfter" => SleepUnusedTabsAfter = SleepUnusedTabsAfter::Never, any, false;
+    sleep_unused_tabs_after: "sleepUnusedTabsAfter" => SleepUnusedTabsAfter = SleepUnusedTabsAfter::OneHour, any, false;
     load_profiles_when_opened: "loadProfilesWhenOpened" => bool = true, any, false;
     keep_active_sites: "keepActiveSites" => Vec<String> = Vec::new(), any, true;
     extension_side_panel_width: "extensionSidePanelWidth" => f64 = 360.0, positive, false;
@@ -771,6 +771,56 @@ pub const RETIRED_DEFAULTS: [RetiredDefault; 2] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetiredTextDefault {
+    pub key: &'static str,
+    pub old: &'static str,
+    pub applied: &'static str,
+    pub waits_for_sync: bool,
+}
+
+pub const RETIRED_TEXT_DEFAULTS: [RetiredTextDefault; 2] = [
+    RetiredTextDefault {
+        key: "unloadProfilesAfter",
+        old: "never",
+        applied: "unloadProfilesAfter:oneHourByDefault",
+        waits_for_sync: false,
+    },
+    RetiredTextDefault {
+        key: "sleepUnusedTabsAfter",
+        old: "never",
+        applied: "sleepUnusedTabsAfter:oneHourByDefault",
+        waits_for_sync: false,
+    },
+];
+
+fn retire_default(
+    saved: &mut Fields,
+    meta: &mut SettingsMeta,
+    wait_for_sync: bool,
+    key: &str,
+    old: &Value,
+    applied: &str,
+    waits_for_sync: bool,
+) -> bool {
+    if meta.inferred.iter().any(|k| k == applied) {
+        return false;
+    }
+    let nobody_chose_old = saved.get(key) == Some(old) && !meta.chosen_here(key);
+    if !nobody_chose_old {
+        meta.inferred.push(applied.to_owned());
+        return true;
+    }
+    if wait_for_sync && waits_for_sync {
+        return false;
+    }
+    saved.shift_remove(key);
+    meta.chosen.retain(|k| k != key);
+    meta.inferred.retain(|k| k != key);
+    meta.inferred.push(applied.to_owned());
+    true
+}
+
 pub fn with_retired_defaults(
     saved: &mut Fields,
     meta: &mut SettingsMeta,
@@ -778,24 +828,26 @@ pub fn with_retired_defaults(
 ) -> bool {
     let mut changed = false;
     for retired in RETIRED_DEFAULTS {
-        if meta.inferred.iter().any(|k| k == retired.applied) {
-            continue;
-        }
-        let nobody_chose_old = saved.get(retired.key) == Some(&Value::Bool(retired.old))
-            && !meta.chosen_here(retired.key);
-        if !nobody_chose_old {
-            meta.inferred.push(retired.applied.to_owned());
-            changed = true;
-            continue;
-        }
-        if wait_for_sync && retired.waits_for_sync {
-            continue;
-        }
-        saved.shift_remove(retired.key);
-        meta.chosen.retain(|k| k != retired.key);
-        meta.inferred.retain(|k| k != retired.key);
-        meta.inferred.push(retired.applied.to_owned());
-        changed = true;
+        changed |= retire_default(
+            saved,
+            meta,
+            wait_for_sync,
+            retired.key,
+            &Value::Bool(retired.old),
+            retired.applied,
+            retired.waits_for_sync,
+        );
+    }
+    for retired in RETIRED_TEXT_DEFAULTS {
+        changed |= retire_default(
+            saved,
+            meta,
+            wait_for_sync,
+            retired.key,
+            &Value::String(retired.old.to_owned()),
+            retired.applied,
+            retired.waits_for_sync,
+        );
     }
     changed
 }
@@ -981,21 +1033,34 @@ mod tests {
 
     #[test]
     fn retired_defaults_drop_untouched_old_values_once() {
-        let mut saved = json!({"hideToolbarWhileScrolling": true, "cmdClickCreatesTabGroup": true})
+        let mut saved = json!({"hideToolbarWhileScrolling": true, "cmdClickCreatesTabGroup": true, "unloadProfilesAfter": "never", "sleepUnusedTabsAfter": "never"})
             .as_object()
             .unwrap()
             .clone();
         let mut meta = SettingsMeta {
-            chosen: vec!["cmdClickCreatesTabGroup".into()],
+            chosen: vec![
+                "cmdClickCreatesTabGroup".into(),
+                "sleepUnusedTabsAfter".into(),
+            ],
             inferred: vec![],
             chosen_at: IndexMap::new(),
         };
         assert!(with_retired_defaults(&mut saved, &mut meta, false));
         assert!(!saved.contains_key("hideToolbarWhileScrolling"));
         assert!(saved.contains_key("cmdClickCreatesTabGroup"));
+        assert!(!saved.contains_key("unloadProfilesAfter"));
+        assert_eq!(saved.get("sleepUnusedTabsAfter"), Some(&json!("never")));
         assert!(
             meta.inferred
                 .contains(&"hideToolbarWhileScrolling:offByDefault".to_owned())
+        );
+        assert!(
+            meta.inferred
+                .contains(&"unloadProfilesAfter:oneHourByDefault".to_owned())
+        );
+        assert!(
+            meta.inferred
+                .contains(&"sleepUnusedTabsAfter:oneHourByDefault".to_owned())
         );
         assert!(!with_retired_defaults(&mut saved, &mut meta, false));
         let mut waiting = json!({"cmdClickCreatesTabGroup": true})
