@@ -44,6 +44,7 @@ pub struct LaunchConfig {
     pub background: bool,
     pub allow_audio: bool,
     pub allow_occlusion: bool,
+    pub memory_tuning: bool,
     pub remote_debugging_port: Option<u16>,
     pub open_urls: Vec<String>,
     pub switches: Vec<String>,
@@ -517,6 +518,11 @@ pub fn parse(
         ardia_engine::launch::instance_flag(instance.as_deref(), "allowOcclusion");
     let force_release_notes = flag_on(env(FORCE_RELEASE_NOTES_ENV))
         || ardia_engine::launch::instance_flag(instance.as_deref(), "releaseNotes");
+    let memory_tuning = env(ardia_engine::launch::SWITCHES_ENV)
+        .and_then(|text| {
+            ardia_engine::launch::switch_value(&text, ardia_engine::launch::MEMORY_TUNING_SWITCH)
+        })
+        .unwrap_or(true);
     CliOutcome::Run(Box::new(LaunchConfig {
         program,
         data_dir,
@@ -530,6 +536,7 @@ pub fn parse(
         background,
         allow_audio,
         allow_occlusion,
+        memory_tuning,
         remote_debugging_port,
         open_urls,
         switches,
@@ -578,6 +585,7 @@ impl LaunchConfig {
         options.background = self.background;
         options.allow_audio = self.allow_audio;
         options.allow_occlusion = self.allow_occlusion;
+        options.memory_tuning = self.memory_tuning;
         options.remote_debugging_port = self.remote_debugging_port;
         options.extra_switches = self.switches.clone();
         options.page_full_screen_without_key_window = crate::adopt::TEST_BUILD
@@ -683,6 +691,22 @@ mod tests {
                     .page_full_screen_without_key_window
             );
         }
+    }
+
+    #[test]
+    fn memory_tuning_comes_from_the_launch_switches() {
+        assert!(config(&[], &[]).memory_tuning);
+        for value in ["memoryTuning=off", "MEMORYTUNING=0", "memorytuning=FALSE"] {
+            let launch = config(&[], &[("ARDIA_SWITCHES", value)]);
+            assert!(!launch.memory_tuning, "{value}");
+            assert!(!launch.launch_options().memory_tuning, "{value}");
+        }
+        for value in ["memoryTuning=on", "memoryTuning=off,memoryTuning=1"] {
+            let launch = config(&[], &[("ARDIA_SWITCHES", value)]);
+            assert!(launch.memory_tuning, "{value}");
+            assert!(launch.launch_options().memory_tuning, "{value}");
+        }
+        assert!(config(&[], &[("ARDIA_SWITCHES", "memoryTuning=bad")]).memory_tuning);
     }
 
     #[test]
