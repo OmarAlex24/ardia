@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_VISIT_TIMES: usize = 50;
+pub const MAX_STORED_DATA_FAVICON_BYTES: usize = 4096;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -14,7 +15,7 @@ pub struct HistoryEntry {
     pub url: String,
     #[serde(default, deserialize_with = "json::lenient")]
     pub title: String,
-    #[serde(default, deserialize_with = "json::lenient")]
+    #[serde(default, deserialize_with = "kept_favicon")]
     pub favicon: Option<String>,
     #[serde(default, deserialize_with = "json::lenient")]
     pub visits: u32,
@@ -28,6 +29,20 @@ pub struct HistoryEntry {
     pub visit_times: Vec<Millis>,
 }
 
+fn kept_favicon<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let favicon: Option<String> = json::lenient_option(deserializer)?;
+    Ok(favicon.filter(|icon| favicon_worth_keeping(icon)))
+}
+
+pub fn favicon_worth_keeping(favicon: &str) -> bool {
+    !favicon
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+        || favicon.len() <= MAX_STORED_DATA_FAVICON_BYTES
+}
+
 impl HistoryEntry {
     pub fn frecency(&self, now: Millis) -> f64 {
         let weight = |at: Millis| match (now - at) / DAY_MS {
@@ -37,12 +52,15 @@ impl HistoryEntry {
             31..=89 => 30.0,
             _ => 10.0,
         };
-        let samples: Vec<Millis> = if self.visit_times.is_empty() {
-            vec![self.last_visit]
+        let (sum, count) = if self.visit_times.is_empty() {
+            (weight(self.last_visit), 1.0)
         } else {
-            self.visit_times.clone()
+            (
+                self.visit_times.iter().map(|&at| weight(at)).sum::<f64>(),
+                self.visit_times.len() as f64,
+            )
         };
-        let mean = samples.iter().map(|&at| weight(at)).sum::<f64>() / samples.len() as f64;
+        let mean = sum / count;
         mean * f64::from(self.visits.max(1))
     }
 
@@ -102,7 +120,9 @@ impl History {
             entry.title = title.to_owned();
         }
         if favicon.is_some() {
-            entry.favicon = favicon.map(str::to_owned);
+            entry.favicon = favicon
+                .filter(|icon| favicon_worth_keeping(icon))
+                .map(str::to_owned);
         }
         entry.visits = entry.visits.saturating_add(1);
         entry.last_visit = entry.last_visit.max(at);
@@ -213,6 +233,36 @@ mod tests {
         history.record_visit("javascript:alert(1)", "x", None, NOW);
         history.record_visit("", "x", None, NOW);
         assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn oversized_data_favicons_are_not_kept_in_history() {
+        let mut history = History::default();
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_STORED_DATA_FAVICON_BYTES + 1)
+        );
+        history.record_visit("https://a.example/", "A", Some(&huge), NOW);
+        assert_eq!(history.get("https://a.example/").unwrap().favicon, None);
+        let small = format!("data:image/png;base64,{}", "A".repeat(128));
+        history.record_visit("https://a.example/", "A", Some(&small), NOW + 1);
+        assert_eq!(
+            history
+                .get("https://a.example/")
+                .unwrap()
+                .favicon
+                .as_deref(),
+            Some(small.as_str())
+        );
+        let saved: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "url": "https://a.example/",
+            "title": "A",
+            "favicon": huge,
+            "visits": 1,
+            "lastVisit": NOW
+        }))
+        .unwrap();
+        assert_eq!(saved.favicon, None);
     }
 
     #[test]

@@ -2300,7 +2300,10 @@ impl AppCoordinator {
         self.dispatch_quietly(Action::UpdatePage {
             tab: state_tab.clone(),
             update: PageUpdate {
-                favicon: Some(url.clone()),
+                favicon: Some(
+                    url.clone()
+                        .filter(|icon| ardia_state::history::favicon_worth_keeping(icon)),
+                ),
                 ..PageUpdate::default()
             },
         });
@@ -2313,10 +2316,6 @@ impl AppCoordinator {
         if already {
             return;
         }
-        self.bridge
-            .lock()
-            .icon_urls
-            .insert(state_tab.clone(), url.clone());
         if let Some(bytes) = favicons::data_url_bytes(&url) {
             self.set_icon_theme(&state_tab, Some(favicons::theme_for_bytes(&bytes)));
             return;
@@ -2325,6 +2324,10 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
         }
+        self.bridge
+            .lock()
+            .icon_urls
+            .insert(state_tab.clone(), url.clone());
         if let Some(theme) = self.cached_icon_theme(&url) {
             self.set_icon_theme(&state_tab, Some(theme));
             return;
