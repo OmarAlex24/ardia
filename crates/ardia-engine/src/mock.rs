@@ -42,6 +42,7 @@ pub enum MockCall {
     ChooseFilesToOpen(Option<EngineWindowId>),
     ExtensionActionStates(EngineTabId),
     SleepIfUnused(EngineTabId, f64),
+    SleepIfHidden(EngineTabId, f64),
     WakeIfSleeping(EngineTabId),
 }
 
@@ -2051,6 +2052,7 @@ impl BrowserEngine for MockBrowserEngine {
         let capture = entry.capture;
         let discarded = entry.info.discarded;
         let soft = state.soft_keeps.get(&tab).cloned().unwrap_or_default();
+        state.calls.push(MockCall::SleepIfHidden(tab, seconds));
         Ok(if discarded {
             Vec::new()
         } else if shown {

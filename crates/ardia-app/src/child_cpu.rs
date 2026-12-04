@@ -1,43 +1,63 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ardia_state::TabId;
 use serde_json::Value;
 
 use crate::busy_tabs::CpuReading;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProcessKey {
+    pub pid: i32,
+    pub started: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MemoryReading {
     pub pid: i32,
-    pub started: f64,
+    pub started: u64,
     pub memory_bytes: u64,
 }
 
-pub fn memory_by_tab(
-    readings: &[MemoryReading],
-    tasks: &Value,
-    sessions: &HashMap<i64, TabId>,
-) -> HashMap<TabId, u64> {
-    let memory_by_pid: HashMap<i32, u64> = readings
+impl MemoryReading {
+    fn key(&self) -> ProcessKey {
+        ProcessKey {
+            pid: self.pid,
+            started: self.started,
+        }
+    }
+}
+
+pub fn memory_by_process(readings: &[MemoryReading]) -> HashMap<ProcessKey, u64> {
+    readings
         .iter()
         .filter(|reading| reading.pid > 0 && reading.memory_bytes > 0)
-        .fold(HashMap::new(), |mut by_pid, reading| {
-            by_pid
-                .entry(reading.pid)
+        .fold(HashMap::new(), |mut by_process, reading| {
+            by_process
+                .entry(reading.key())
                 .and_modify(|memory| *memory = (*memory).max(reading.memory_bytes))
                 .or_insert(reading.memory_bytes);
-            by_pid
-        });
+            by_process
+        })
+}
+
+pub fn task_tabs_by_process(
+    processes: &HashMap<ProcessKey, u64>,
+    tasks: &Value,
+    sessions: &HashMap<i64, TabId>,
+) -> HashMap<ProcessKey, Vec<TabId>> {
+    let keys_by_pid: HashMap<i32, ProcessKey> =
+        processes.keys().map(|key| (key.pid, *key)).collect();
     let rows = tasks
         .get("tasks")
         .and_then(Value::as_array)
         .or_else(|| tasks.as_array());
-    let mut tabs_by_pid: HashMap<i32, Vec<TabId>> = HashMap::new();
+    let mut tabs_by_process: HashMap<ProcessKey, Vec<TabId>> = HashMap::new();
     for task in rows.into_iter().flatten() {
-        let Some(pid) = task
+        let Some(key) = task
             .get("pid")
             .and_then(Value::as_i64)
             .and_then(|pid| i32::try_from(pid).ok())
-            .filter(|pid| memory_by_pid.contains_key(pid))
+            .and_then(|pid| keys_by_pid.get(&pid))
         else {
             continue;
         };
@@ -50,20 +70,34 @@ pub fn memory_by_tab(
             let Some(tab) = id.as_i64().and_then(|id| sessions.get(&id)) else {
                 continue;
             };
-            let tabs = tabs_by_pid.entry(pid).or_default();
+            let tabs = tabs_by_process.entry(*key).or_default();
             if !tabs.contains(tab) {
                 tabs.push(tab.clone());
             }
         }
     }
+    tabs_by_process
+}
+
+pub fn memory_by_tab(
+    processes: &HashMap<ProcessKey, u64>,
+    process_tabs: &HashMap<ProcessKey, Vec<TabId>>,
+    shown: &HashSet<TabId>,
+) -> HashMap<TabId, u64> {
     let mut memory = HashMap::new();
-    for (pid, tabs) in tabs_by_pid {
-        let Some(bytes) = memory_by_pid.get(&pid).copied() else {
+    for (process, tabs) in process_tabs {
+        if tabs.is_empty() || tabs.iter().any(|tab| shown.contains(tab)) {
+            continue;
+        }
+        let Some(bytes) = processes.get(process).copied() else {
             continue;
         };
-        let share = bytes / tabs.len().max(1) as u64;
+        let share = bytes / tabs.len() as u64;
         for tab in tabs {
-            memory.insert(tab, share);
+            memory
+                .entry(tab.clone())
+                .and_modify(|total: &mut u64| *total = total.saturating_add(share))
+                .or_insert(share);
         }
     }
     memory
@@ -243,7 +277,7 @@ mod mac {
                 .into_iter()
                 .map(|(pid, started, usage)| crate::child_cpu::MemoryReading {
                     pid,
-                    started: started as f64,
+                    started,
                     memory_bytes: usage.ri_phys_footprint,
                 })
                 .collect(),
@@ -253,14 +287,27 @@ mod mac {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::HashSet;
+
     use super::{MemoryReading, is_renderer_command};
 
-    fn stat_parts(stat: &str) -> Option<(u64, u64)> {
+    fn stat_parts(stat: &str) -> Option<(i32, u64, u64)> {
         let close = stat.rfind(')')?;
         let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let ppid = fields.get(1)?.parse().ok()?;
         let started = fields.get(19)?.parse().ok()?;
         let rss_pages = fields.get(21)?.parse().ok()?;
-        Some((started, rss_pages))
+        Some((ppid, started, rss_pages))
+    }
+
+    fn children_of(pid: i32) -> Option<Vec<i32>> {
+        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+        Some(
+            children
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect(),
+        )
     }
 
     pub fn memory_sample() -> Option<Vec<MemoryReading>> {
@@ -268,26 +315,29 @@ mod linux {
         if page_size <= 0 {
             return None;
         }
+        let me = std::process::id() as i32;
+        let mut seen = HashSet::from([me]);
+        let mut pending: Vec<(i32, i32)> =
+            children_of(me)?.into_iter().map(|pid| (pid, me)).collect();
         let mut rows = Vec::new();
-        for entry in std::fs::read_dir("/proc").ok()? {
-            let Ok(entry) = entry else {
+        while let Some((pid, parent)) = pending.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let path = format!("/proc/{pid}");
+            let Ok(stat) = std::fs::read_to_string(format!("{path}/stat")) else {
                 continue;
             };
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-            else {
+            let Some((ppid, started, rss_pages)) = stat_parts(&stat) else {
                 continue;
             };
-            let path = entry.path();
-            let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+            if ppid != parent {
                 continue;
-            };
-            let Some((started, rss_pages)) = stat_parts(&stat) else {
-                continue;
-            };
-            let Ok(cmdline) = std::fs::read_to_string(path.join("cmdline")) else {
+            }
+            if let Some(children) = children_of(pid) {
+                pending.extend(children.into_iter().map(|child| (child, pid)));
+            }
+            let Ok(cmdline) = std::fs::read_to_string(format!("{path}/cmdline")) else {
                 continue;
             };
             if !is_renderer_command(&cmdline.replace('\0', " ")) {
@@ -295,7 +345,7 @@ mod linux {
             }
             rows.push(MemoryReading {
                 pid,
-                started: started as f64,
+                started,
                 memory_bytes: rss_pages.saturating_mul(page_size as u64),
             });
         }
@@ -309,7 +359,7 @@ mod linux {
         #[test]
         fn proc_stat_fields_survive_spaces_in_the_process_name() {
             let stat = "123 (renderer process) S 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 999 0 25\n";
-            assert_eq!(stat_parts(stat), Some((999, 25)));
+            assert_eq!(stat_parts(stat), Some((42, 999, 25)));
         }
     }
 }
@@ -353,20 +403,28 @@ mod tests {
         assert!(!is_renderer_command("Helper --type=gpu-process"));
     }
 
+    fn reading(pid: i32, started: u64, memory_bytes: u64) -> MemoryReading {
+        MemoryReading {
+            pid,
+            started,
+            memory_bytes,
+        }
+    }
+
+    fn attributed_memory(
+        readings: &[MemoryReading],
+        tasks: &Value,
+        sessions: &HashMap<i64, TabId>,
+        shown: &HashSet<TabId>,
+    ) -> HashMap<TabId, u64> {
+        let processes = memory_by_process(readings);
+        let process_tabs = task_tabs_by_process(&processes, tasks, sessions);
+        memory_by_tab(&processes, &process_tabs, shown)
+    }
+
     #[test]
     fn process_memory_is_attributed_once_and_shared_across_its_tabs() {
-        let readings = vec![
-            MemoryReading {
-                pid: 10,
-                started: 1.0,
-                memory_bytes: 300,
-            },
-            MemoryReading {
-                pid: 11,
-                started: 2.0,
-                memory_bytes: 100,
-            },
-        ];
+        let readings = vec![reading(10, 1, 300), reading(11, 2, 100)];
         let sessions = HashMap::from([
             (1, TabId::new("a")),
             (2, TabId::new("b")),
@@ -378,10 +436,68 @@ mod tests {
             {"pid": 11, "tabIds": [3]},
             {"pid": 12, "tabIds": [1]}
         ]});
-        let memory = memory_by_tab(&readings, &tasks, &sessions);
+        let memory = attributed_memory(&readings, &tasks, &sessions, &HashSet::new());
         assert_eq!(memory.get(&TabId::new("a")), Some(&150));
         assert_eq!(memory.get(&TabId::new("b")), Some(&150));
         assert_eq!(memory.get(&TabId::new("c")), Some(&100));
+    }
+
+    #[test]
+    fn a_tabs_main_frame_and_oopif_memory_add_up() {
+        let mib = 1u64 << 20;
+        let readings = vec![reading(10, 1, 400 * mib), reading(11, 2, 15 * mib)];
+        let sessions = HashMap::from([(1, TabId::new("a"))]);
+        for rows in [
+            serde_json::json!({"tasks": [
+                {"pid": 10, "tabIds": [1]},
+                {"pid": 11, "tabIds": [1]}
+            ]}),
+            serde_json::json!({"tasks": [
+                {"pid": 11, "tabIds": [1]},
+                {"pid": 10, "tabIds": [1]}
+            ]}),
+        ] {
+            let memory = attributed_memory(&readings, &rows, &sessions, &HashSet::new());
+            assert_eq!(memory.get(&TabId::new("a")), Some(&(415 * mib)));
+        }
+    }
+
+    #[test]
+    fn hidden_tabs_get_no_memory_from_a_process_kept_alive_by_a_shown_tab() {
+        let readings = vec![reading(10, 1, 300)];
+        let sessions = HashMap::from([
+            (1, TabId::new("shown")),
+            (2, TabId::new("hidden-a")),
+            (3, TabId::new("hidden-b")),
+        ]);
+        let tasks = serde_json::json!({"tasks": [
+            {"pid": 10, "tabIds": [1]},
+            {"pid": 10, "tabIds": [1, 2, 3]}
+        ]});
+        let memory = attributed_memory(
+            &readings,
+            &tasks,
+            &sessions,
+            &HashSet::from([TabId::new("shown")]),
+        );
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn process_identity_includes_the_start_time() {
+        let readings = vec![reading(10, 2, 300)];
+        let processes = memory_by_process(&readings);
+        let sessions = HashMap::from([(1, TabId::new("a"))]);
+        let tasks = serde_json::json!({"tasks": [{"pid": 10, "tabIds": [1]}]});
+        let process_tabs = task_tabs_by_process(&processes, &tasks, &sessions);
+        assert!(process_tabs.contains_key(&ProcessKey {
+            pid: 10,
+            started: 2
+        }));
+        assert!(!process_tabs.contains_key(&ProcessKey {
+            pid: 10,
+            started: 1
+        }));
     }
 
     #[cfg(target_os = "macos")]

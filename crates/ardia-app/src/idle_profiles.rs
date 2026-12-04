@@ -1412,8 +1412,6 @@ mod tests {
     #[test]
     fn the_unload_delay_needs_memory_saver() {
         let mut settings = Settings::default();
-        assert_eq!(profile_unload_delay(&settings), Some(60 * 60_000));
-        settings.unload_profiles_after = UnloadProfilesAfter::Never;
         assert_eq!(profile_unload_delay(&settings), None);
         settings.unload_profiles_after = UnloadProfilesAfter::FifteenMinutes;
         assert_eq!(profile_unload_delay(&settings), Some(15 * 60_000));

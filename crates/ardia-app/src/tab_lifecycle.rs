@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use ardia_telemetry::Consent;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
 
+use crate::child_cpu::{MemoryReading, ProcessKey};
 use crate::coordinator::AppCoordinator;
 use crate::system_state::{MemoryPressure, SystemState};
 
@@ -31,6 +32,7 @@ const RECENTLY_AUDIBLE_MS: Millis = MINUTE_MS;
 const FREQUENT_SWITCHES: u32 = 15;
 const SLEEPS_PER_TICK: usize = 4;
 const SWEEP_EVERY_MS: Millis = MINUTE_MS;
+const MEMORY_TASKS_TTL_MS: Millis = 5 * MINUTE_MS;
 const PRESSURE_ARMS_AFTER: Duration = Duration::from_secs(10);
 const ASK_AGAIN_MS: Millis = 10 * MINUTE_MS;
 const KEPT_RECENTLY_MS: Millis = 60 * MINUTE_MS;
@@ -113,49 +115,48 @@ pub fn sleep_rules(settings: &Settings, system: Option<&SystemState>) -> Option<
         ceiling,
         per_gib,
         hidden_ms,
-        memory_mib_per_gib,
+        memory_share,
         memory_floor,
         memory_ceiling,
         heavy_mb,
         heavy_hidden_ms,
     ) = match settings.memory_saver_mode {
         MemorySaverMode::Moderate => (
-            8,
+            12,
             24,
-            0.5,
+            1.5,
             60 * MINUTE_MS,
-            64,
-            1024 * mib,
+            0.12,
             2048 * mib,
-            256,
-            20 * MINUTE_MS,
+            3072 * mib,
+            512,
+            30 * MINUTE_MS,
         ),
         MemorySaverMode::Balanced => (
-            4,
+            6,
             12,
-            0.25,
+            0.5,
             30 * MINUTE_MS,
-            32,
+            0.08,
             512 * mib,
-            1024 * mib,
-            128,
-            10 * MINUTE_MS,
+            2560 * mib,
+            256,
+            15 * MINUTE_MS,
         ),
         MemorySaverMode::Maximum => (
-            2,
-            6,
-            0.125,
+            4,
+            8,
+            0.25,
+            15 * MINUTE_MS,
+            0.04,
+            384 * mib,
+            1024 * mib,
+            192,
             10 * MINUTE_MS,
-            16,
-            256 * mib,
-            512 * mib,
-            64,
-            5 * MINUTE_MS,
         ),
     };
-    let memory_budget_bytes =
-        (((system.physical_memory as f64 / GIB) * memory_mib_per_gib as f64).round() as u64 * mib)
-            .clamp(memory_floor, memory_ceiling);
+    let memory_budget_bytes = ((system.physical_memory as f64 * memory_share).round() as u64)
+        .clamp(memory_floor, memory_ceiling);
     let heavy_tab_bytes = heavy_mb * mib;
     let pressured = |pressure_hidden_ms: Millis, every_ms: Millis| SleepRules {
         tabs: floor,
@@ -295,18 +296,36 @@ pub fn tabs_to_sleep(awake: &[TabSleepFacts], now: Millis, rules: &SleepRules) -
             }
         }
     }
-    let facts = |id: &TabId| awake.iter().find(|tab| &tab.id == id);
+    let order: HashMap<TabId, (u64, Millis)> = awake
+        .iter()
+        .map(|tab| (tab.id.clone(), (tab.memory_bytes, tab.last_seen_at)))
+        .collect();
     plan.sleep.sort_by(|a, b| {
-        let a = facts(a);
-        let b = facts(b);
-        b.map_or(0, |tab| tab.memory_bytes)
-            .cmp(&a.map_or(0, |tab| tab.memory_bytes))
-            .then(
-                a.map_or(Millis::MAX, |tab| tab.last_seen_at)
-                    .cmp(&b.map_or(Millis::MAX, |tab| tab.last_seen_at)),
-            )
+        let a = order.get(a).copied().unwrap_or((0, Millis::MAX));
+        let b = order.get(b).copied().unwrap_or((0, Millis::MAX));
+        b.0.cmp(&a.0).then(a.1.cmp(&b.1))
     });
     plan
+}
+
+fn memory_sample_attention(processes: &HashMap<ProcessKey, u64>, rules: &SleepRules) -> bool {
+    let total = processes
+        .values()
+        .fold(0u64, |total, bytes| total.saturating_add(*bytes));
+    total >= rules.memory_budget_bytes
+        || processes
+            .values()
+            .any(|bytes| *bytes >= rules.heavy_tab_bytes)
+}
+
+fn memory_lookup_needed(
+    keys: &BTreeSet<ProcessKey>,
+    cached: &BTreeSet<ProcessKey>,
+    lookup_at: Option<Millis>,
+    now: Millis,
+) -> bool {
+    !keys.is_empty()
+        && (keys != cached || lookup_at.is_none_or(|at| now - at >= MEMORY_TASKS_TTL_MS))
 }
 
 pub fn unused_after_ms(settings: &Settings) -> Option<Millis> {
@@ -732,9 +751,14 @@ pub struct LifecycleBook {
     counted_vetoes: HashSet<(TabId, SleepVeto)>,
     counted_in: Option<Option<Consent>>,
     pub(crate) history_bound: HashSet<TabId>,
-    memory_by_tab: HashMap<TabId, u64>,
+    memory_processes: HashMap<ProcessKey, u64>,
+    memory_process_tabs: HashMap<ProcessKey, Vec<TabId>>,
+    memory_lookup_keys: BTreeSet<ProcessKey>,
+    memory_lookup_at: Option<Millis>,
+    memory_lookup_pending: bool,
+    memory_attention: bool,
     memory_sample_at: Option<Millis>,
-    memory_sample_generation: u64,
+    memory_sample_unsupported: bool,
     pub(crate) profiles: crate::idle_profiles::ProfileUnloading,
     pub(crate) busy: crate::busy_tabs::BusyBook,
 }
@@ -930,7 +954,9 @@ impl LifecycleBook {
         self.ask_again_at.retain(|tab, at| listed(tab) && *at > now);
         self.kept_at
             .retain(|tab, at| listed(tab) && now - *at < KEPT_RECENTLY_MS);
-        self.memory_by_tab.retain(|tab, _| listed(tab));
+        for tabs in self.memory_process_tabs.values_mut() {
+            tabs.retain(|tab| listed(tab));
+        }
     }
 }
 
@@ -1006,6 +1032,7 @@ impl LifecycleTicker {
             (readings, now, generation)
         });
         let had_busy = busy.is_some();
+        coordinator.sample_memory_for_lifecycle(&state, &system, now);
         let queued = coordinator.queue_lifecycle_tick(&state, system, busy, now);
         if queued {
             self.last_queued = Some(Instant::now());
@@ -1187,13 +1214,25 @@ impl AppCoordinator {
         self.bridge.lock().lifecycle.note_front(window, tab);
     }
 
+    fn hidden_memory_bytes(&self, state: &BrowserState) -> u64 {
+        let shown = shown_everywhere(state);
+        let bridge = self.bridge.lock();
+        crate::child_cpu::memory_by_tab(
+            &bridge.lifecycle.memory_processes,
+            &bridge.lifecycle.memory_process_tabs,
+            &shown,
+        )
+        .values()
+        .fold(0u64, |total, bytes| total.saturating_add(*bytes))
+    }
+
     fn reload_recent_tabs(&self) {
         let Some(system) = self.bridge.lock().lifecycle.system else {
             return;
         };
         let state = self.store().snapshot();
         let shown = shown_everywhere(&state);
-        let current_memory: u64 = self.bridge.lock().lifecycle.memory_by_tab.values().sum();
+        let current_memory = self.hidden_memory_bytes(&state);
         let ids = recent_tabs_to_reload(
             &state,
             &shown,
@@ -1219,7 +1258,7 @@ impl AppCoordinator {
         let Some(system) = self.bridge.lock().lifecycle.system else {
             return;
         };
-        let current_memory: u64 = self.bridge.lock().lifecycle.memory_by_tab.values().sum();
+        let current_memory = self.hidden_memory_bytes(&state);
         if recent_reload_count(&state.settings, &system, current_memory) == 0 {
             return;
         }
@@ -1449,11 +1488,54 @@ impl AppCoordinator {
         now: Millis,
     ) -> bool {
         state.settings.memory_saver
+            && !bridge.lifecycle.memory_sample_unsupported
             && Self::has_hidden_awake_page(bridge, state)
             && bridge
                 .lifecycle
                 .memory_sample_at
                 .is_none_or(|at| now - at >= SWEEP_EVERY_MS)
+    }
+
+    fn sample_memory_for_lifecycle(&self, state: &BrowserState, system: &SystemState, now: Millis) {
+        let due = {
+            let bridge = self.bridge.lock();
+            Self::memory_sample_due(&bridge, state, now)
+        };
+        if !due {
+            return;
+        }
+        {
+            let mut bridge = self.bridge.lock();
+            bridge.lifecycle.memory_sample_at = Some(now);
+        }
+        let readings = crate::child_cpu::memory_sample();
+        self.record_memory_sample(readings, state, system);
+    }
+
+    fn record_memory_sample(
+        &self,
+        readings: Option<Vec<MemoryReading>>,
+        state: &BrowserState,
+        system: &SystemState,
+    ) {
+        let Some(readings) = readings else {
+            let mut bridge = self.bridge.lock();
+            let book = &mut bridge.lifecycle;
+            book.memory_sample_unsupported = true;
+            book.memory_processes.clear();
+            book.memory_process_tabs.clear();
+            return;
+        };
+        let processes = crate::child_cpu::memory_by_process(&readings);
+        let attention = sleep_rules(&state.settings, Some(system))
+            .is_some_and(|rules| memory_sample_attention(&processes, &rules));
+        let current: HashSet<ProcessKey> = processes.keys().copied().collect();
+        let mut bridge = self.bridge.lock();
+        let book = &mut bridge.lifecycle;
+        book.memory_processes = processes;
+        book.memory_process_tabs
+            .retain(|process, _| current.contains(process));
+        book.memory_attention = attention;
     }
 
     fn tab_is_playing(bridge: &crate::coordinator::Bridge, tab: &Tab) -> bool {
@@ -1506,9 +1588,6 @@ impl AppCoordinator {
                 .last_release_at
                 .is_none_or(|at| now - at >= crate::idle_profiles::RELEASE_EVERY_MS)
         {
-            return true;
-        }
-        if Self::memory_sample_due(bridge, state, now) {
             return true;
         }
         let unused_wanted = unused_after_ms(&state.settings).is_some();
@@ -1609,7 +1688,10 @@ impl AppCoordinator {
                 None => return Some(Duration::ZERO),
             }
         }
-        if state.settings.memory_saver && Self::has_hidden_awake_page(bridge, state) {
+        if state.settings.memory_saver
+            && !book.memory_sample_unsupported
+            && Self::has_hidden_awake_page(bridge, state)
+        {
             match book.memory_sample_at {
                 Some(at) => soonest(ms_until(at + SWEEP_EVERY_MS)),
                 None => return Some(Duration::ZERO),
@@ -1681,6 +1763,7 @@ impl AppCoordinator {
             return false;
         }
         let needed = bridge.lifecycle.pending_busy.is_some()
+            || bridge.lifecycle.memory_attention
             || Self::lifecycle_needs_main_locked(&bridge, state, system, now);
         if needed {
             bridge.lifecycle.tick_queued = true;
@@ -1752,8 +1835,10 @@ impl AppCoordinator {
         }
         self.update_battery_saver(true, false);
         self.push_memory_saver();
-        self.refresh_memory_by_tab(&state, now);
-        self.sweep_if_due(&state, now, pressure_rose);
+        let waiting_for_memory_tasks = self.refresh_memory_tasks(now);
+        if !waiting_for_memory_tasks {
+            self.sweep_if_due(&state, now, pressure_rose);
+        }
         self.sweep_unused_if_due(now);
         self.tend_profiles(&state, now);
         if let Some((readings, sampled_at, generation)) = sampled_busy {
@@ -1761,35 +1846,42 @@ impl AppCoordinator {
         }
     }
 
-    fn refresh_memory_by_tab(&self, state: &BrowserState, now: Millis) {
-        let due = {
-            let bridge = self.bridge.lock();
-            Self::memory_sample_due(&bridge, state, now)
-        };
-        if !due {
-            return;
-        }
-        {
-            let mut bridge = self.bridge.lock();
-            bridge.lifecycle.memory_sample_at = Some(now);
-        }
-        let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
-            return;
-        };
-        let readings = crate::child_cpu::memory_sample();
-        {
+    fn refresh_memory_tasks(&self, now: Millis) -> bool {
+        let (processes, should_lookup, waiting) = {
             let mut bridge = self.bridge.lock();
             let book = &mut bridge.lifecycle;
-            if readings.is_none() {
-                book.memory_by_tab.clear();
-                return;
+            if !book.memory_attention {
+                return false;
             }
-            book.memory_sample_generation += 1;
-        }
-        let Some(readings) = readings else {
-            return;
+            book.memory_attention = false;
+            let keys: BTreeSet<ProcessKey> = book.memory_processes.keys().copied().collect();
+            let should_lookup = !book.memory_lookup_pending
+                && memory_lookup_needed(
+                    &keys,
+                    &book.memory_lookup_keys,
+                    book.memory_lookup_at,
+                    now,
+                );
+            let uncached = book.memory_lookup_at.is_none();
+            if should_lookup {
+                book.memory_lookup_pending = true;
+                book.memory_lookup_keys = keys;
+            }
+            (
+                book.memory_processes.clone(),
+                should_lookup,
+                book.memory_lookup_pending && uncached,
+            )
         };
-        let generation = self.bridge.lock().lifecycle.memory_sample_generation;
+        if !should_lookup {
+            return waiting;
+        }
+        let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
+            let mut bridge = self.bridge.lock();
+            bridge.lifecycle.memory_lookup_pending = false;
+            bridge.lifecycle.memory_lookup_keys.clear();
+            return false;
+        };
         let reply = engine.call_service("ac_tasks_list", "", "{}");
         let me = self.weak();
         self.spawn(async move {
@@ -1797,22 +1889,26 @@ impl AppCoordinator {
             let Some(me) = me.upgrade() else {
                 return;
             };
-            let current = me.bridge.lock().lifecycle.memory_sample_generation;
-            if current != generation {
-                return;
-            }
-            let memory = tasks.map(|tasks| {
-                crate::child_cpu::memory_by_tab(&readings, &tasks, &me.session_tab_map())
+            let process_tabs = tasks.map(|tasks| {
+                crate::child_cpu::task_tabs_by_process(&processes, &tasks, &me.session_tab_map())
             });
+            let completed_at = ardia_state::store::now_ms();
             {
                 let mut bridge = me.bridge.lock();
                 let book = &mut bridge.lifecycle;
-                if let Some(memory) = memory {
-                    book.memory_by_tab = memory;
+                book.memory_lookup_pending = false;
+                if let Some(process_tabs) = process_tabs {
+                    book.memory_process_tabs = process_tabs;
+                    book.memory_lookup_at = Some(completed_at);
+                } else {
+                    book.memory_lookup_keys.clear();
                 }
             }
+            let state = me.store().snapshot();
+            me.sweep_if_due(&state, completed_at, false);
             me.wake_lifecycle();
         });
+        waiting
     }
 
     fn sleep_facts(
@@ -1820,6 +1916,7 @@ impl AppCoordinator {
         state: &BrowserState,
         tab: &Tab,
         shown: &HashSet<TabId>,
+        memory_bytes: u64,
     ) -> TabSleepFacts {
         let bridge = self.bridge.lock();
         let book = &bridge.lifecycle;
@@ -1846,7 +1943,7 @@ impl AppCoordinator {
             loading: tab.live.loading,
             ask_again_at: book.ask_again_at.get(&tab.id).copied().unwrap_or(0),
             reopened_soon: book.reopened_soon.contains_key(&tab.id),
-            memory_bytes: book.memory_by_tab.get(&tab.id).copied().unwrap_or(0),
+            memory_bytes,
         }
     }
 
@@ -1907,20 +2004,33 @@ impl AppCoordinator {
             return;
         };
         let shown_ids: Vec<TabId> = shown_everywhere(state).into_iter().collect();
+        let visible: HashSet<TabId> = shown_ids.iter().cloned().collect();
         let shown: HashSet<TabId> = ardia_state::pin_share::with_shared_family(state, &shown_ids)
             .into_iter()
             .collect();
-        {
+        let memory = {
             let mut bridge = self.bridge.lock();
             let book = &mut bridge.lifecycle;
             for tab in &shown {
                 book.seen_at.insert(tab.clone(), now);
             }
             book.forget_missing(state, now);
-        }
+            crate::child_cpu::memory_by_tab(
+                &book.memory_processes,
+                &book.memory_process_tabs,
+                &visible,
+            )
+        };
         let facts: Vec<TabSleepFacts> = awake
             .iter()
-            .map(|(tab, _)| self.sleep_facts(state, tab, &shown))
+            .map(|(tab, _)| {
+                self.sleep_facts(
+                    state,
+                    tab,
+                    &shown,
+                    memory.get(&tab.id).copied().unwrap_or(0),
+                )
+            })
             .collect();
         let plan = tabs_to_sleep(&facts, now, rules);
         let consent = crate::counted::token();
@@ -1964,12 +2074,19 @@ impl AppCoordinator {
             );
             asking
         };
-        let hidden_seconds = rules.hidden_ms as f64 / 1000.0;
+        let hidden_ms_by_tab: HashMap<TabId, Millis> = facts
+            .iter()
+            .map(|tab| (tab.id.clone(), hidden_ms_for(tab, rules)))
+            .collect();
         for tab in asking {
             let Some(engine_tab) = self.engine_tab(&tab) else {
                 continue;
             };
-            let answer = engine.sleep_if_hidden(engine_tab, hidden_seconds);
+            let hidden_ms = hidden_ms_by_tab
+                .get(&tab)
+                .copied()
+                .unwrap_or(rules.hidden_ms);
+            let answer = engine.sleep_if_hidden(engine_tab, hidden_ms as f64 / 1000.0);
             if matches!(&answer, Ok(kept_by) if kept_by.is_empty()) {
                 self.mark_slept(&tab);
             }
@@ -2032,7 +2149,7 @@ impl AppCoordinator {
         tab: &Tab,
         shown: &HashSet<TabId>,
     ) -> TabSleepFacts {
-        let mut facts = self.sleep_facts(state, tab, shown);
+        let mut facts = self.sleep_facts(state, tab, shown, 0);
         facts.ask_again_at = self
             .bridge
             .lock()
@@ -2245,12 +2362,23 @@ pub(crate) mod tests {
         let rules = sleep_rules(&settings, Some(&system(24))).unwrap();
         assert_eq!(
             (rules.tabs, rules.hidden_ms, rules.every_ms),
-            (6, 30 * MINUTE_MS, MINUTE_MS)
+            (12, 30 * MINUTE_MS, MINUTE_MS)
         );
-        assert_eq!(rules.memory_budget_bytes, 768 * 1024 * 1024);
-        assert_eq!(rules.heavy_tab_bytes, 128 * 1024 * 1024);
-        assert_eq!(rules.heavy_hidden_ms, 10 * MINUTE_MS);
+        assert_eq!(rules.memory_budget_bytes, 2061584302);
+        assert_eq!(rules.heavy_tab_bytes, 256 * 1024 * 1024);
+        assert_eq!(rules.heavy_hidden_ms, 15 * MINUTE_MS);
+        settings.memory_saver_mode = MemorySaverMode::Moderate;
+        let rules = sleep_rules(&settings, Some(&system(24))).unwrap();
+        assert_eq!((rules.tabs, rules.hidden_ms), (24, 60 * MINUTE_MS));
+        assert_eq!(rules.memory_budget_bytes, 3092376453);
+        assert_eq!(rules.heavy_tab_bytes, 512 * 1024 * 1024);
+        assert_eq!(rules.heavy_hidden_ms, 30 * MINUTE_MS);
         settings.memory_saver_mode = MemorySaverMode::Maximum;
+        let rules = sleep_rules(&settings, Some(&system(24))).unwrap();
+        assert_eq!((rules.tabs, rules.hidden_ms), (6, 15 * MINUTE_MS));
+        assert_eq!(rules.memory_budget_bytes, 1030792151);
+        assert_eq!(rules.heavy_tab_bytes, 192 * 1024 * 1024);
+        assert_eq!(rules.heavy_hidden_ms, 10 * MINUTE_MS);
         let tight = SystemState {
             memory_pressure: MemoryPressure::Critical,
             ..system(8)
@@ -2258,10 +2386,44 @@ pub(crate) mod tests {
         let rules = sleep_rules(&settings, Some(&tight)).unwrap();
         assert_eq!(
             (rules.tabs, rules.hidden_ms, rules.every_ms),
-            (2, 2 * MINUTE_MS, 10_000)
+            (4, 2 * MINUTE_MS, 10_000)
         );
         settings.memory_saver = false;
         assert!(sleep_rules(&settings, Some(&system(8))).is_none());
+    }
+
+    #[test]
+    fn task_lookup_cache_waits_for_new_processes_or_its_ttl() {
+        let key = ProcessKey {
+            pid: 44,
+            started: 9,
+        };
+        let keys = BTreeSet::from([key]);
+        let same = BTreeSet::from([key]);
+        let changed = BTreeSet::from([ProcessKey {
+            pid: 44,
+            started: 10,
+        }]);
+        let at = 100 * MINUTE_MS;
+        assert!(!memory_lookup_needed(
+            &keys,
+            &same,
+            Some(at),
+            at + MEMORY_TASKS_TTL_MS - 1
+        ));
+        assert!(memory_lookup_needed(
+            &keys,
+            &same,
+            Some(at),
+            at + MEMORY_TASKS_TTL_MS
+        ));
+        assert!(memory_lookup_needed(&keys, &changed, Some(at), at + 1));
+        assert!(!memory_lookup_needed(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+            at
+        ));
     }
 
     #[test]
@@ -2355,6 +2517,101 @@ pub(crate) mod tests {
         assert_eq!(
             plan.vetoed,
             vec![(TabId::new("young-heavy"), SleepVeto::RecentlySeen)]
+        );
+    }
+
+    #[test]
+    fn sweep_passes_each_renderer_its_own_hidden_grace() {
+        let mib = 1u64 << 20;
+        let world = World::new(2);
+        let [heavy, light] = [&world.hidden[0], &world.hidden[1]];
+        let state = world.app.store().snapshot();
+        let awake: Vec<(Tab, EngineTabId)> = [heavy, light]
+            .into_iter()
+            .map(|tab| {
+                (
+                    (**state.tab(tab.as_str()).expect("listed tab")).clone(),
+                    world.engine_tab(tab),
+                )
+            })
+            .collect();
+        let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+        world.seen(heavy, now - 11 * MINUTE_MS);
+        world.seen(light, now - 61 * MINUTE_MS);
+        {
+            let mut bridge = world.app.bridge.lock();
+            let book = &mut bridge.lifecycle;
+            for (pid, tab, bytes) in [(9101, heavy, 600 * mib), (9102, light, 20 * mib)] {
+                let process = ProcessKey { pid, started: 1 };
+                book.memory_processes.insert(process, bytes);
+                book.memory_process_tabs.insert(process, vec![tab.clone()]);
+            }
+        }
+        let rules = SleepRules {
+            tabs: 10,
+            hidden_ms: 60 * MINUTE_MS,
+            pressure: MemoryPressure::Normal,
+            per_tick: 4,
+            every_ms: MINUTE_MS,
+            memory_budget_bytes: 10 * mib,
+            heavy_tab_bytes: 256 * mib,
+            heavy_hidden_ms: 10 * MINUTE_MS,
+        };
+        world.engine.take_calls();
+        world.app.sweep(&state, &awake, &rules, now);
+        assert_eq!(
+            world.hidden_asks(),
+            vec![
+                (world.engine_tab(heavy), 600.0),
+                (world.engine_tab(light), 3600.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn ten_idle_minutes_of_normal_renderer_memory_never_ask_for_task_tabs() {
+        let world = World::new(1);
+        let state = world.app.store().snapshot();
+        let steady = SystemState {
+            on_battery: false,
+            battery_level: Some(1.0),
+            low_power_mode: false,
+            memory_pressure: MemoryPressure::Normal,
+            physical_memory: 16 << 30,
+        };
+        let readings = vec![
+            MemoryReading {
+                pid: 9201,
+                started: 1,
+                memory_bytes: 120 * 1024 * 1024,
+            },
+            MemoryReading {
+                pid: 9202,
+                started: 1,
+                memory_bytes: 80 * 1024 * 1024,
+            },
+        ];
+        world.engine.take_calls();
+        for minute in 0..=10 {
+            world
+                .app
+                .record_memory_sample(Some(readings.clone()), &state, &steady);
+            assert!(
+                !world.app.bridge.lock().lifecycle.memory_attention,
+                "minute {minute} stays below the budget and heavy threshold"
+            );
+            assert!(
+                !world
+                    .app
+                    .refresh_memory_tasks(ardia_state::store::now_ms() + minute * MINUTE_MS)
+            );
+        }
+        assert!(
+            world.engine.take_calls().iter().all(|call| !matches!(
+                call,
+                ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_tasks_list"
+            )),
+            "normal memory never asks Chromium for task-manager samples"
         );
     }
 
@@ -2658,15 +2915,15 @@ pub(crate) mod tests {
         let balanced: Vec<usize> = [8, 16, 24, 32, 64, 128]
             .map(|gib| tabs(MemorySaverMode::Balanced, gib))
             .into();
-        assert_eq!(balanced, vec![4, 4, 6, 8, 12, 12]);
+        assert_eq!(balanced, vec![6, 8, 12, 12, 12, 12]);
         let moderate: Vec<usize> = [8, 16, 24, 32, 64]
             .map(|gib| tabs(MemorySaverMode::Moderate, gib))
             .into();
-        assert_eq!(moderate, vec![8, 8, 12, 16, 24]);
+        assert_eq!(moderate, vec![12, 24, 24, 24, 24]);
         let maximum: Vec<usize> = [8, 16, 24, 32, 64]
             .map(|gib| tabs(MemorySaverMode::Maximum, gib))
             .into();
-        assert_eq!(maximum, vec![2, 2, 3, 4, 6]);
+        assert_eq!(maximum, vec![4, 4, 6, 8, 8]);
     }
 
     #[test]
@@ -2935,6 +3192,19 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter_map(|call| match call {
                     ardia_engine::mock::MockCall::SleepIfUnused(tab, seconds) => {
+                        Some((tab, seconds))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn hidden_asks(&self) -> Vec<(EngineTabId, f64)> {
+            self.engine
+                .take_calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    ardia_engine::mock::MockCall::SleepIfHidden(tab, seconds) => {
                         Some((tab, seconds))
                     }
                     _ => None,
@@ -3822,13 +4092,6 @@ pub(crate) mod tests {
         assert!(!world.app.lifecycle_needs_main(&state, steady, t0 + 4_999));
         assert!(world.app.lifecycle_needs_main(&state, steady, t0 + 5_000));
         world.app.bridge.lock().lifecycle.memory_saver_retry_at = None;
-        assert!(world.app.lifecycle_needs_main(
-            &state,
-            steady,
-            t0 + crate::idle_profiles::CHECK_EVERY_MS
-        ));
-        world.app.bridge.lock().lifecycle.memory_sample_at =
-            Some(t0 + crate::idle_profiles::CHECK_EVERY_MS);
         assert!(!world.app.lifecycle_needs_main(
             &state,
             steady,

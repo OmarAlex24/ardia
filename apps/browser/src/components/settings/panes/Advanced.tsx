@@ -46,13 +46,13 @@ const MEMORY_SAVER_LEVELS: Record<MemorySaverPreset, { title: string; descriptio
   },
   moderate: {
     title: "Moderate",
-    description: () => (PLATFORM_FEATURES.unloadsIdleProfiles ? "Sleeps tabs slowly and unloads idle profiles after an hour." : "Sleeps tabs slowly. Profiles load on open."),
-    settings: { memorySaver: true, memorySaverMode: "moderate", loadProfilesWhenOpened: true, unloadProfilesAfter: "1h" },
+    description: () => "Sleeps tabs slowly. Profiles load on open.",
+    settings: { memorySaver: true, memorySaverMode: "moderate", loadProfilesWhenOpened: true, unloadProfilesAfter: "never" },
   },
   balanced: {
     title: "Balanced (recommended)",
-    description: () => (PLATFORM_FEATURES.unloadsIdleProfiles ? "Sleeps idle tabs automatically and unloads idle profiles after an hour." : "Sleeps idle tabs automatically. Profiles load on open."),
-    settings: { memorySaver: true, memorySaverMode: "balanced", loadProfilesWhenOpened: true, unloadProfilesAfter: "1h" },
+    description: () => "Sleeps idle tabs automatically. Profiles load on open.",
+    settings: { memorySaver: true, memorySaverMode: "balanced", loadProfilesWhenOpened: true, unloadProfilesAfter: "never" },
   },
   maximum: {
     title: "Maximum",

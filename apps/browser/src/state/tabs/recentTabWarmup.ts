@@ -12,21 +12,16 @@ export function reloadRecentTabs(sys: SystemState) {
   const busy = sys.onBattery || sys.lowPowerMode || sys.memoryPressure !== "normal";
   const s = store();
   const settings = s.settings;
-  const count = busy
-    ? 0
-    : !settings.memorySaver
-      ? gb >= 16
-        ? 1
-        : 0
-      : settings.memorySaverMode === "moderate"
-        ? gb >= 32
-          ? 2
-          : gb >= 16
-            ? 1
-            : 0
-        : settings.memorySaverMode === "balanced" && gb >= 24
-          ? 1
-          : 0;
+  let count = 0;
+  if (!busy) {
+    if (!settings.memorySaver) {
+      count = gb >= 16 ? 1 : 0;
+    } else if (settings.memorySaverMode === "moderate") {
+      count = gb >= 32 ? 2 : gb >= 16 ? 1 : 0;
+    } else if (settings.memorySaverMode === "balanced") {
+      count = gb >= 24 ? 1 : 0;
+    }
+  }
   const shown = shownTabIds(s);
   const since = Date.now() - 24 * 60 * 60_000;
   const ids = Object.values(s.tabs)
