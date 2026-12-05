@@ -283,9 +283,134 @@ fn enforce_live_byte_budget(state: &mut AtlasState<MetalAtlasTextures>) {
     if state.backend.live_bytes <= state.backend.max_live_bytes {
         return;
     }
-    state.evict_least_recently_used_while(|backend, _, _| {
-        backend.live_bytes_after_pending_reclaim() > backend.target_live_bytes
+    let mut pending_release = PendingRelease::new(&state.backend);
+    let mut evicted_tile = None;
+    state.evict_least_recently_used_while(|backend, _, tile| {
+        if let Some(evicted) = evicted_tile.take() {
+            pending_release.note_evicted(backend, evicted);
+        }
+        if backend.live_bytes.saturating_sub(pending_release.bytes) <= backend.target_live_bytes {
+            false
+        } else {
+            evicted_tile = Some(tile);
+            true
+        }
     });
+}
+
+struct PendingRelease {
+    textures: HashMap<AtlasTextureId, PendingTextureRelease>,
+    retired_tiles: VecDeque<AtlasTile>,
+    bytes: u64,
+}
+
+struct PendingTextureRelease {
+    format: MTLPixelFormat,
+    live_atlas_keys: u32,
+    texture_bytes: u64,
+    retired_count: u32,
+    retired_bytes: u64,
+}
+
+impl PendingTextureRelease {
+    fn new(texture: &MetalAtlasTexture) -> Self {
+        Self {
+            format: texture.format,
+            live_atlas_keys: texture.live_atlas_keys,
+            texture_bytes: texture.bytes,
+            retired_count: 0,
+            retired_bytes: 0,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        if self.live_atlas_keys > 0 && self.retired_count == self.live_atlas_keys {
+            self.texture_bytes
+        } else {
+            self.retired_bytes.min(self.texture_bytes)
+        }
+    }
+
+    fn tile_bytes(&self, tile: AtlasTile) -> u64 {
+        texture_byte_size(tile.bounds.size, self.format)
+    }
+}
+
+impl PendingRelease {
+    fn new(backend: &MetalAtlasTextures) -> Self {
+        let textures = [&backend.monochrome_textures, &backend.polychrome_textures]
+            .into_iter()
+            .flat_map(|textures| textures.textures.iter())
+            .flatten()
+            .map(|texture| (texture.id, PendingTextureRelease::new(texture)))
+            .collect();
+        let mut pending = Self {
+            textures,
+            retired_tiles: VecDeque::new(),
+            bytes: 0,
+        };
+        for (_, tile) in &backend.retired_tiles {
+            pending.retire_tile(*tile);
+        }
+        pending
+    }
+
+    fn note_evicted(&mut self, backend: &MetalAtlasTextures, tile: AtlasTile) {
+        if backend
+            .retired_tiles
+            .back()
+            .is_some_and(|(_, retired)| *retired == tile)
+        {
+            self.retire_tile(tile);
+        } else {
+            self.release_tile(tile);
+        }
+        while self.retired_tiles.len() > backend.retired_tiles.len() {
+            if let Some(retired) = self.retired_tiles.pop_front() {
+                self.release_retired_tile(retired);
+            }
+        }
+    }
+
+    fn retire_tile(&mut self, tile: AtlasTile) {
+        self.retired_tiles.push_back(tile);
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.retired_count = texture.retired_count.saturating_add(1);
+            texture.retired_bytes = texture
+                .retired_bytes
+                .saturating_add(texture.tile_bytes(tile));
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn release_tile(&mut self, tile: AtlasTile) {
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.live_atlas_keys = texture.live_atlas_keys.saturating_sub(1);
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn release_retired_tile(&mut self, tile: AtlasTile) {
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.retired_count = texture.retired_count.saturating_sub(1);
+            texture.retired_bytes = texture
+                .retired_bytes
+                .saturating_sub(texture.tile_bytes(tile));
+            texture.live_atlas_keys = texture.live_atlas_keys.saturating_sub(1);
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn replace_bytes(bytes: &mut u64, before: u64, after: u64) {
+        if after >= before {
+            *bytes = bytes.saturating_add(after - before);
+        } else {
+            *bytes = bytes.saturating_sub(before - after);
+        }
+    }
 }
 
 impl MetalAtlasTextures {
@@ -337,38 +462,6 @@ impl AtlasBackend for MetalAtlasTextures {
 }
 
 impl MetalAtlasTextures {
-    fn bytes_pending_release(&self) -> u64 {
-        let mut retired_tiles_by_texture = HashMap::<AtlasTextureId, (u32, u64)>::new();
-        for (_, tile) in &self.retired_tiles {
-            let Some(texture) = self.texture(tile.texture_id) else {
-                continue;
-            };
-            let (count, bytes) = retired_tiles_by_texture.entry(tile.texture_id).or_default();
-            *count += 1;
-            *bytes = bytes.saturating_add(texture_byte_size(tile.bounds.size, texture.format));
-        }
-        [&self.monochrome_textures, &self.polychrome_textures]
-            .into_iter()
-            .flat_map(|textures| textures.textures.iter())
-            .flatten()
-            .map(|texture| {
-                let (count, bytes) = retired_tiles_by_texture
-                    .get(&texture.id)
-                    .copied()
-                    .unwrap_or_default();
-                if texture.live_atlas_keys > 0 && count == texture.live_atlas_keys {
-                    texture.bytes
-                } else {
-                    bytes.min(texture.bytes)
-                }
-            })
-            .sum()
-    }
-
-    fn live_bytes_after_pending_reclaim(&self) -> u64 {
-        self.live_bytes.saturating_sub(self.bytes_pending_release())
-    }
-
     fn reclaim_finished_tiles(&mut self) {
         if self.retired_tiles.is_empty() && self.retired_textures.is_empty() {
             return;
