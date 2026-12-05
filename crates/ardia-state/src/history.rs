@@ -122,10 +122,10 @@ impl KeyIndex {
         entries.saturating_mul(2).max(2).next_power_of_two()
     }
 
-    fn with_capacity(entries: usize) -> Self {
+    fn with_capacity(entries: usize, random: RandomState) -> Self {
         let capacity = Self::table_capacity(entries);
         Self {
-            random: RandomState::new(),
+            random,
             slots: vec![EMPTY_INDEX; capacity].into_boxed_slice(),
             mask: capacity - 1,
             len: 0,
@@ -221,8 +221,7 @@ impl HistoryBase {
             entries.push(entry);
         }
         let sorted = last_visits.windows(2).all(|pair| pair[0] >= pair[1]);
-        let mut index = KeyIndex::with_capacity(entries.len());
-        index.random = random;
+        let mut index = KeyIndex::with_capacity(entries.len(), random);
         for (position, &hash) in hashes.iter().enumerate() {
             index.insert_unique(hash, position);
             index.len += 1;
@@ -475,7 +474,11 @@ impl History {
     }
 
     fn compact_if_needed(&mut self) {
-        if self.delta.mutations >= COMPACT_AFTER {
+        self.compact_if_needed_after(COMPACT_AFTER);
+    }
+
+    fn compact_if_needed_after(&mut self, compact_after: usize) {
+        if self.delta.mutations >= compact_after {
             self.compact();
         }
     }
@@ -557,7 +560,7 @@ impl History {
         base_order_key(self.clean_position_at(excluded, clean_index))
     }
 
-    fn fast_trim(&mut self) -> bool {
+    fn fast_trim(&mut self, cap: usize) -> bool {
         let mut excluded: Vec<usize> = self.delta.base.keys().copied().collect();
         excluded.sort_unstable();
         let clean_count = self.base.entries.len() - excluded.len();
@@ -603,11 +606,9 @@ impl History {
             );
             item.final_index = item.insertion + sort_index;
         }
-        let dropped_ordered = items
-            .iter()
-            .position(|item| item.final_index == MAX_ENTRIES);
+        let dropped_ordered = items.iter().position(|item| item.final_index == cap);
         let dropped_clean = if dropped_ordered.is_none() {
-            let clean_index = MAX_ENTRIES - items.len();
+            let clean_index = cap - items.len();
             Some(self.clean_position_at(&excluded, clean_index))
         } else {
             None
@@ -647,7 +648,7 @@ impl History {
         }
         let mut survivors = Vec::with_capacity(items.len());
         for item in items {
-            if item.final_index == MAX_ENTRIES {
+            if item.final_index == cap {
                 if let Some(position) = item.base_position {
                     base_delta.insert(position, BaseDelta::Removed);
                     if !item.was_ordered {
@@ -695,7 +696,7 @@ impl History {
         let mut values = Vec::with_capacity(capacity);
         let mut hashes = Vec::with_capacity(capacity);
         let mut last_visits = Vec::with_capacity(capacity);
-        let mut index = KeyIndex::with_capacity(capacity);
+        let mut index = KeyIndex::with_capacity(capacity, RandomState::new());
         for entry in input {
             let mut entry = entry;
             entry.favicon = entry.favicon.filter(|icon| favicon_worth_keeping(icon));
@@ -743,6 +744,18 @@ impl History {
     }
 
     pub fn record_visit(&mut self, url: &str, title: &str, favicon: Option<&str>, at: Millis) {
+        self.record_visit_with_limits(url, title, favicon, at, MAX_ENTRIES, COMPACT_AFTER);
+    }
+
+    fn record_visit_with_limits(
+        &mut self,
+        url: &str,
+        title: &str,
+        favicon: Option<&str>,
+        at: Millis,
+        cap: usize,
+        compact_after: usize,
+    ) {
         if url.is_empty() || crate::omnibox::url::is_javascript_url(url) {
             return;
         }
@@ -800,8 +813,8 @@ impl History {
             }
         }
         self.note_mutation();
-        self.trim();
-        self.compact_if_needed();
+        self.trim_to_cap(cap);
+        self.compact_if_needed_after(compact_after);
     }
 
     pub fn set_title(&mut self, url: &str, title: &str) -> bool {
@@ -929,10 +942,14 @@ impl History {
     }
 
     fn trim(&mut self) {
-        if self.len() <= MAX_ENTRIES {
+        self.trim_to_cap(MAX_ENTRIES);
+    }
+
+    fn trim_to_cap(&mut self, cap: usize) {
+        if self.len() <= cap {
             return;
         }
-        if self.len() == MAX_ENTRIES + 1 && self.base.sorted && self.fast_trim() {
+        if self.len() == cap + 1 && self.base.sorted && self.fast_trim(cap) {
             return;
         }
         let mut sortable: Vec<(Millis, usize, u64, Arc<HistoryEntry>)> = self
@@ -943,7 +960,7 @@ impl History {
             })
             .collect();
         sortable.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        sortable.truncate(MAX_ENTRIES);
+        sortable.truncate(cap);
         self.install_entries(
             sortable
                 .into_iter()
@@ -1171,12 +1188,16 @@ mod tests {
         }
 
         fn trim(&mut self) {
-            if self.entries.len() <= MAX_ENTRIES {
+            self.trim_to_cap(MAX_ENTRIES);
+        }
+
+        fn trim_to_cap(&mut self, cap: usize) {
+            if self.entries.len() <= cap {
                 return;
             }
             self.entries
                 .sort_by(|_, a, _, b| b.last_visit.cmp(&a.last_visit));
-            self.entries.truncate(MAX_ENTRIES);
+            self.entries.truncate(cap);
         }
     }
 
@@ -1335,6 +1356,46 @@ mod tests {
     fn assert_large_same(actual: &History, reference: &ReferenceHistory) {
         assert_eq!(actual.len(), reference.entries.len());
         assert!(actual.entries().eq(reference.entries.values()));
+    }
+
+    #[test]
+    fn small_cap_fast_trimming_matches_indexmap_repeatedly() {
+        const CAP: usize = 9;
+        const STEPS: usize = 180;
+        let entries: Vec<HistoryEntry> = (0..CAP)
+            .map(|index| {
+                let at = NOW + (CAP - index) as i64;
+                HistoryEntry {
+                    url: format!("https://small-cap.example/{index}"),
+                    title: format!("Small cap {index}"),
+                    favicon: None,
+                    visits: 1,
+                    last_visit: at,
+                    visit_times: vec![at],
+                }
+            })
+            .collect();
+        let mut actual = History::from_entries(entries.clone());
+        let mut reference = ReferenceHistory::from_entries(entries);
+        let mut snapshots = vec![(actual.clone(), reference.clone())];
+        let mut fast_trims = 0;
+        for step in 0..STEPS {
+            let at = NOW + CAP as i64 + step as i64 + 1;
+            let url = format!("https://small-cap-new.example/{step}");
+            let base_before = Arc::as_ptr(&actual.base);
+            actual.record_visit_with_limits(&url, "Small cap new", None, at, CAP, usize::MAX);
+            reference.record_visit(&url, "Small cap new", None, at);
+            reference.trim_to_cap(CAP);
+            fast_trims += usize::from(Arc::as_ptr(&actual.base) == base_before);
+            if step % 29 == 0 {
+                snapshots.push((actual.clone(), reference.clone()));
+            }
+            assert_same(&actual, &reference);
+        }
+        assert_eq!(fast_trims, STEPS);
+        for (actual, reference) in snapshots {
+            assert_same(&actual, &reference);
+        }
     }
 
     #[test]

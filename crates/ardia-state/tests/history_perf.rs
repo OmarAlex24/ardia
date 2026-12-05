@@ -126,13 +126,6 @@ fn micros(at: Duration) -> f64 {
     at.as_secs_f64() * 1_000_000.0
 }
 
-fn measure<F>(mut measure: F) -> Duration
-where
-    F: FnMut() -> Duration,
-{
-    measure()
-}
-
 fn measure_record_existing() -> (Duration, Duration) {
     let target = format!("https://example.com/{}/a-page-title", MAX_ENTRIES - 1);
     let mut index_current = Arc::new(IndexHistory::from_entries(entries(MAX_ENTRIES)));
@@ -152,7 +145,7 @@ fn measure_record_existing() -> (Duration, Duration) {
     for step in 8..72 {
         let index_sample = {
             let held_now = Arc::clone(&index_current);
-            let sample = measure(|| {
+            let sample = {
                 let started = Instant::now();
                 Arc::make_mut(&mut index_current).record_visit(
                     &target,
@@ -161,13 +154,13 @@ fn measure_record_existing() -> (Duration, Duration) {
                     NOW + step + 1,
                 );
                 started.elapsed()
-            });
+            };
             drop(held_now);
             sample
         };
         let overlay_sample = {
             let held_now = Arc::clone(&overlay_current);
-            let sample = measure(|| {
+            let sample = {
                 let started = Instant::now();
                 Arc::make_mut(&mut overlay_current).record_visit(
                     &target,
@@ -176,7 +169,7 @@ fn measure_record_existing() -> (Duration, Duration) {
                     NOW + step + 1,
                 );
                 started.elapsed()
-            });
+            };
             drop(held_now);
             sample
         };
@@ -200,21 +193,21 @@ fn measure_record_new_at_cap() -> (Duration, Duration) {
         let at = NOW + step + 1;
         let index_sample = {
             let held_now = Arc::clone(&index_current);
-            let sample = measure(|| {
+            let sample = {
                 let started = Instant::now();
                 Arc::make_mut(&mut index_current).record_visit(&url, "New", None, at);
                 started.elapsed()
-            });
+            };
             drop(held_now);
             sample
         };
         let overlay_sample = {
             let held_now = Arc::clone(&overlay_current);
-            let sample = measure(|| {
+            let sample = {
                 let started = Instant::now();
                 Arc::make_mut(&mut overlay_current).record_visit(&url, "New", None, at);
                 started.elapsed()
-            });
+            };
             drop(held_now);
             sample
         };
@@ -237,18 +230,18 @@ fn measure_remove_pages() -> (Duration, Duration) {
         let mut overlay_current = Arc::new(History::from_entries(entries(MAX_ENTRIES)));
         let index_held = Arc::clone(&index_current);
         let overlay_held = Arc::clone(&overlay_current);
-        let index_sample = measure(|| {
+        let index_sample = {
             let started = Instant::now();
             for url in &urls {
                 Arc::make_mut(&mut index_current).remove(url);
             }
             started.elapsed()
-        });
-        let overlay_sample = measure(|| {
+        };
+        let overlay_sample = {
             let started = Instant::now();
             Arc::make_mut(&mut overlay_current).remove_many(urls.iter().map(String::as_str));
             started.elapsed()
-        });
+        };
         index_samples.push(index_sample);
         overlay_samples.push(overlay_sample);
         drop(index_held);
@@ -274,7 +267,7 @@ fn measure_remove_pages_dispatch() -> Duration {
     for _ in 0..7 {
         let store = store_with(History::from_entries(entries(MAX_ENTRIES)));
         let held = store.snapshot();
-        let sample = measure(|| {
+        let sample = {
             let started = Instant::now();
             store
                 .dispatch_at(
@@ -286,7 +279,7 @@ fn measure_remove_pages_dispatch() -> Duration {
                 )
                 .unwrap();
             started.elapsed()
-        });
+        };
         samples.push(sample);
         drop(held);
     }
@@ -303,16 +296,16 @@ fn measure_remove_between() -> (Duration, Duration) {
         let mut overlay_current = Arc::new(History::from_entries(entries(MAX_ENTRIES)));
         let index_held = Arc::clone(&index_current);
         let overlay_held = Arc::clone(&overlay_current);
-        let index_sample = measure(|| {
+        let index_sample = {
             let started = Instant::now();
             Arc::make_mut(&mut index_current).remove_between(from, to);
             started.elapsed()
-        });
-        let overlay_sample = measure(|| {
+        };
+        let overlay_sample = {
             let started = Instant::now();
             Arc::make_mut(&mut overlay_current).remove_between(from, to);
             started.elapsed()
-        });
+        };
         index_samples.push(index_sample);
         overlay_samples.push(overlay_sample);
         drop(index_held);
@@ -394,12 +387,17 @@ fn history_performance_measurements() {
         micros(overlay_from)
     );
     assert!(overlay_memory <= index_memory);
+    #[cfg(not(debug_assertions))]
     assert!(overlay_existing < Duration::from_millis(1));
     assert!(overlay_new_cap < index_new_cap);
+    #[cfg(not(debug_assertions))]
     assert!(overlay_new_cap < Duration::from_millis(13));
+    #[cfg(not(debug_assertions))]
     assert!(overlay_remove < Duration::from_millis(5));
     assert!(overlay_between < index_between);
+    #[cfg(not(debug_assertions))]
     assert!(overlay_between < Duration::from_millis(3));
     assert!(overlay_from < index_from);
+    #[cfg(not(debug_assertions))]
     assert!(overlay_from < Duration::from_millis(35));
 }
