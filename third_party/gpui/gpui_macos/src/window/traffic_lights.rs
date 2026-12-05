@@ -78,6 +78,10 @@ mod tests {
         fn is_ready(&self) -> bool {
             true
         }
+
+        fn is_stale(&self) -> bool {
+            false
+        }
     }
 
     fn planned_with(requests: &mut TrafficLightRequests) -> Layout {

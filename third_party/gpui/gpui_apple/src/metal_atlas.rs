@@ -15,7 +15,7 @@ use objc2_metal::{
 use parking_lot::Mutex;
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     ffi::c_void,
     ptr::NonNull,
     sync::{
@@ -25,6 +25,9 @@ use std::{
 };
 
 pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+
+const MAX_LIVE_ATLAS_BYTES: u64 = 192 * 1024 * 1024;
+const TARGET_LIVE_ATLAS_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) type AtlasReclaimable = Arc<dyn Fn() + Send + Sync>;
 
@@ -125,6 +128,10 @@ impl MetalAtlas {
             polychrome_textures: AtlasTextureList::default(),
             gpu_reads: Arc::default(),
             retired_tiles: VecDeque::new(),
+            retired_textures: VecDeque::new(),
+            live_bytes: 0,
+            max_live_bytes: MAX_LIVE_ATLAS_BYTES,
+            target_live_bytes: TARGET_LIVE_ATLAS_BYTES,
             #[cfg(test)]
             retired_tiles_examined: 0,
         })))
@@ -136,6 +143,14 @@ impl MetalAtlas {
 
     pub(crate) fn reclaim_finished_tiles(&self) {
         self.0.lock().backend.reclaim_finished_tiles();
+    }
+
+    pub fn evict_all(&self) {
+        self.0.lock().clear(|backend| backend.retire_all_textures());
+    }
+
+    pub fn live_bytes(&self) -> u64 {
+        self.0.lock().backend.live_bytes
     }
 
     #[cfg(test)]
@@ -223,6 +238,10 @@ struct MetalAtlasTextures {
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     gpu_reads: Arc<AtlasGpuReads>,
     retired_tiles: VecDeque<(u64, AtlasTile)>,
+    retired_textures: VecDeque<(u64, MetalAtlasTexture)>,
+    live_bytes: u64,
+    max_live_bytes: u64,
+    target_live_bytes: u64,
     #[cfg(test)]
     retired_tiles_examined: usize,
 }
@@ -246,6 +265,151 @@ impl PlatformAtlas for MetalAtlas {
 
     fn eviction_generation(&self) -> u64 {
         self.0.lock().eviction_generation()
+    }
+
+    fn trim_to_budget(&self) {
+        let mut state = self.0.lock();
+        state.backend.reclaim_finished_tiles();
+        enforce_live_byte_budget(&mut state);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.0.lock().contains(key)
+    }
+}
+
+fn enforce_live_byte_budget(state: &mut AtlasState<MetalAtlasTextures>) {
+    if state.backend.live_bytes <= state.backend.max_live_bytes {
+        return;
+    }
+    let mut pending_release = PendingRelease::new(&state.backend);
+    let mut evicted_tile = None;
+    state.evict_least_recently_used_while(|backend, _, tile| {
+        if let Some(evicted) = evicted_tile.take() {
+            pending_release.note_evicted(backend, evicted);
+        }
+        if backend.live_bytes.saturating_sub(pending_release.bytes) <= backend.target_live_bytes {
+            false
+        } else {
+            evicted_tile = Some(tile);
+            true
+        }
+    });
+}
+
+struct PendingRelease {
+    textures: HashMap<AtlasTextureId, PendingTextureRelease>,
+    retired_tiles: VecDeque<AtlasTile>,
+    bytes: u64,
+}
+
+struct PendingTextureRelease {
+    format: MTLPixelFormat,
+    live_atlas_keys: u32,
+    texture_bytes: u64,
+    retired_count: u32,
+    retired_bytes: u64,
+}
+
+impl PendingTextureRelease {
+    fn new(texture: &MetalAtlasTexture) -> Self {
+        Self {
+            format: texture.format,
+            live_atlas_keys: texture.live_atlas_keys,
+            texture_bytes: texture.bytes,
+            retired_count: 0,
+            retired_bytes: 0,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        if self.live_atlas_keys > 0 && self.retired_count == self.live_atlas_keys {
+            self.texture_bytes
+        } else {
+            self.retired_bytes.min(self.texture_bytes)
+        }
+    }
+
+    fn tile_bytes(&self, tile: AtlasTile) -> u64 {
+        texture_byte_size(tile.bounds.size, self.format)
+    }
+}
+
+impl PendingRelease {
+    fn new(backend: &MetalAtlasTextures) -> Self {
+        let textures = [&backend.monochrome_textures, &backend.polychrome_textures]
+            .into_iter()
+            .flat_map(|textures| textures.textures.iter())
+            .flatten()
+            .map(|texture| (texture.id, PendingTextureRelease::new(texture)))
+            .collect();
+        let mut pending = Self {
+            textures,
+            retired_tiles: VecDeque::new(),
+            bytes: 0,
+        };
+        for (_, tile) in &backend.retired_tiles {
+            pending.retire_tile(*tile);
+        }
+        pending
+    }
+
+    fn note_evicted(&mut self, backend: &MetalAtlasTextures, tile: AtlasTile) {
+        if backend
+            .retired_tiles
+            .back()
+            .is_some_and(|(_, retired)| *retired == tile)
+        {
+            self.retire_tile(tile);
+        } else {
+            self.release_tile(tile);
+        }
+        while self.retired_tiles.len() > backend.retired_tiles.len() {
+            if let Some(retired) = self.retired_tiles.pop_front() {
+                self.release_retired_tile(retired);
+            }
+        }
+    }
+
+    fn retire_tile(&mut self, tile: AtlasTile) {
+        self.retired_tiles.push_back(tile);
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.retired_count = texture.retired_count.saturating_add(1);
+            texture.retired_bytes = texture
+                .retired_bytes
+                .saturating_add(texture.tile_bytes(tile));
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn release_tile(&mut self, tile: AtlasTile) {
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.live_atlas_keys = texture.live_atlas_keys.saturating_sub(1);
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn release_retired_tile(&mut self, tile: AtlasTile) {
+        if let Some(texture) = self.textures.get_mut(&tile.texture_id) {
+            let before = texture.bytes();
+            texture.retired_count = texture.retired_count.saturating_sub(1);
+            texture.retired_bytes = texture
+                .retired_bytes
+                .saturating_sub(texture.tile_bytes(tile));
+            texture.live_atlas_keys = texture.live_atlas_keys.saturating_sub(1);
+            Self::replace_bytes(&mut self.bytes, before, texture.bytes());
+        }
+    }
+
+    fn replace_bytes(bytes: &mut u64, before: u64, after: u64) {
+        if after >= before {
+            *bytes = bytes.saturating_add(after - before);
+        } else {
+            *bytes = bytes.saturating_sub(before - after);
+        }
     }
 }
 
@@ -299,7 +463,7 @@ impl AtlasBackend for MetalAtlasTextures {
 
 impl MetalAtlasTextures {
     fn reclaim_finished_tiles(&mut self) {
-        if self.retired_tiles.is_empty() {
+        if self.retired_tiles.is_empty() && self.retired_textures.is_empty() {
             return;
         }
         let mut finished = Vec::new();
@@ -317,10 +481,45 @@ impl MetalAtlasTextures {
                     finished.push(tile);
                 }
             }
-            progress.retired = self.retired_tiles.len();
+            let mut finished_textures = Vec::new();
+            while let Some((serial, _)) = self.retired_textures.front() {
+                if !progress.finished_through(*serial) {
+                    break;
+                }
+                if let Some((_, texture)) = self.retired_textures.pop_front() {
+                    finished_textures.push(texture);
+                }
+            }
+            progress.retired = self.retired_tiles.len() + self.retired_textures.len();
         }
         for tile in finished {
             self.release_tile(tile);
+        }
+    }
+
+    fn retire_texture(&mut self, texture: MetalAtlasTexture) {
+        let serial = self.gpu_reads.latest_submitted();
+        if self.gpu_reads.retire_unless_finished(serial) {
+            self.retired_textures.push_back((serial, texture));
+        }
+    }
+
+    fn retire_all_textures(&mut self) {
+        self.reclaim_finished_tiles();
+        self.retired_tiles.clear();
+        self.gpu_reads.progress.lock().retired = self.retired_textures.len();
+        let mut retired = Vec::new();
+        for textures in [&mut self.monochrome_textures, &mut self.polychrome_textures] {
+            for (index, slot) in textures.textures.iter_mut().enumerate() {
+                if let Some(texture) = slot.take() {
+                    self.live_bytes = self.live_bytes.saturating_sub(texture.bytes);
+                    textures.free_list.push(index);
+                    retired.push(texture);
+                }
+            }
+        }
+        for texture in retired {
+            self.retire_texture(texture);
         }
     }
 
@@ -345,6 +544,7 @@ impl MetalAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                self.live_bytes = self.live_bytes.saturating_sub(texture.bytes);
                 textures.free_list.push(id.index as usize);
             } else {
                 *texture_slot = Some(texture);
@@ -427,6 +627,8 @@ impl MetalAtlasTextures {
             texture_list.textures.push(None);
             index
         });
+        let bytes = texture_byte_size(size, format);
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
 
         let atlas_texture = MetalAtlasTexture {
             id: AtlasTextureId {
@@ -437,6 +639,7 @@ impl MetalAtlasTextures {
             metal_texture,
             format,
             live_atlas_keys: 0,
+            bytes,
         };
 
         Ok(texture_list.textures[index].insert(atlas_texture))
@@ -458,6 +661,7 @@ struct MetalAtlasTexture {
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     format: MTLPixelFormat,
     live_atlas_keys: u32,
+    bytes: u64,
 }
 
 impl MetalAtlasTexture {
@@ -574,6 +778,18 @@ impl<'a> AtlasUpload<'a> {
             bytes_per_row,
         })
     }
+}
+
+fn texture_byte_size(size: Size<DevicePixels>, format: MTLPixelFormat) -> u64 {
+    let bytes_per_pixel = match format {
+        MTLPixelFormat::A8Unorm => 1,
+        MTLPixelFormat::BGRA8Unorm => 4,
+        MTLPixelFormat::RGBA16Float => 8,
+        _ => 4,
+    };
+    u64::from(size.width.0.max(0) as u32)
+        .saturating_mul(u64::from(size.height.0.max(0) as u32))
+        .saturating_mul(bytes_per_pixel)
 }
 
 fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -914,6 +1130,215 @@ mod tests {
     }
 
     #[test]
+    fn evict_all_drops_keys_and_releases_unread_textures() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        let tile = insert_tile(
+            &atlas,
+            key.clone(),
+            Size {
+                width: DevicePixels(64),
+                height: DevicePixels(64),
+            },
+        );
+        assert!(atlas.contains(&key));
+        assert!(atlas.metal_texture(tile.texture_id).is_some());
+        atlas.evict_all();
+        assert!(!atlas.contains(&key));
+        assert!(atlas.metal_texture(tile.texture_id).is_none());
+        assert_eq!(atlas.0.lock().backend.retired_textures.len(), 0);
+        let replacement = insert_tile(&atlas, key, tile.bounds.size);
+        assert_eq!(replacement.texture_id, tile.texture_id);
+        assert!(atlas.metal_texture(replacement.texture_id).is_some());
+    }
+
+    #[test]
+    fn evicted_texture_slots_are_reused_without_growing_the_texture_list() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        let tile_size = Size {
+            width: DevicePixels(350),
+            height: DevicePixels(350),
+        };
+        let first = insert_tile(&atlas, key.clone(), tile_size);
+        let live_bytes = atlas.live_bytes();
+        assert!(live_bytes > 0);
+        for _ in 0..4 {
+            atlas.evict_all();
+            assert_eq!(atlas.live_bytes(), 0);
+            let replacement = insert_tile(&atlas, key.clone(), tile_size);
+            assert_eq!(replacement.texture_id, first.texture_id);
+            assert_eq!(atlas.live_bytes(), live_bytes);
+        }
+        let state = atlas.0.lock();
+        assert_eq!(state.backend.polychrome_textures.textures.len(), 1);
+        assert_eq!(state.backend.polychrome_textures.free_list.len(), 0);
+    }
+
+    #[test]
+    fn get_or_insert_with_never_evicts_to_fit_the_live_byte_budget() {
+        let Some((atlas, _, tile_size)) = budgeted_atlas() else {
+            return;
+        };
+        let first = make_image_key(1, 0);
+        let second = make_image_key(2, 0);
+        let third = make_image_key(3, 0);
+        insert_tile(&atlas, first.clone(), tile_size);
+        insert_tile(&atlas, second.clone(), tile_size);
+        insert_tile(&atlas, third.clone(), tile_size);
+        assert!(atlas.contains(&first));
+        assert!(atlas.contains(&second));
+        assert!(atlas.contains(&third));
+        assert_eq!(atlas.eviction_generation(), 0);
+    }
+
+    #[test]
+    fn trim_to_budget_evicts_least_recently_used_tiles() {
+        let Some((atlas, texture_bytes, tile_size)) = budgeted_atlas() else {
+            return;
+        };
+        let first = make_image_key(1, 0);
+        let second = make_image_key(2, 0);
+        let third = make_image_key(3, 0);
+        insert_tile(&atlas, first.clone(), tile_size);
+        insert_tile(&atlas, second.clone(), tile_size);
+        insert_tile(&atlas, third.clone(), tile_size);
+        let generation = atlas.eviction_generation();
+        atlas.trim_to_budget();
+        assert!(!atlas.contains(&first));
+        assert!(!atlas.contains(&second));
+        assert!(atlas.contains(&third));
+        assert_eq!(atlas.eviction_generation(), generation + 1);
+        assert!(atlas.live_bytes() <= texture_bytes);
+    }
+
+    #[test]
+    fn trim_to_budget_counts_pending_gpu_reclaims_toward_the_target() {
+        let Some((atlas, texture_bytes, tile_size)) = budgeted_atlas() else {
+            return;
+        };
+        let first = make_image_key(1, 0);
+        let second = make_image_key(2, 0);
+        let third = make_image_key(3, 0);
+        insert_tile(&atlas, first.clone(), tile_size);
+        insert_tile(&atlas, second.clone(), tile_size);
+        let third_tile = insert_tile(&atlas, third.clone(), tile_size);
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        let generation = atlas.eviction_generation();
+        atlas.trim_to_budget();
+        assert!(!atlas.contains(&first));
+        assert!(!atlas.contains(&second));
+        assert!(atlas.contains(&third));
+        assert_eq!(atlas.retired_tile_count(), 2);
+        assert_eq!(atlas.eviction_generation(), generation + 1);
+        gpu_reads.finish(in_flight);
+        atlas.reclaim_finished_tiles();
+        assert!(atlas.live_bytes() <= texture_bytes);
+        assert!(atlas.metal_texture(third_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn evict_all_clears_tile_retirements_before_reused_slots_finish_reading() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let tile_size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let key_a = make_image_key(1, 0);
+        let key_b = make_image_key(2, 0);
+        let key_c = make_image_key(3, 0);
+        let tile_a = insert_tile(&atlas, key_a.clone(), tile_size);
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        atlas.remove(&key_a);
+        assert_eq!(atlas.retired_tile_count(), 1);
+        atlas.evict_all();
+        assert_eq!(atlas.retired_tile_count(), 0);
+        assert_eq!(atlas.0.lock().backend.retired_textures.len(), 1);
+        let pixels_b = (0..64 * 64 * 4)
+            .map(|value| (value % 251) as u8)
+            .collect::<Vec<u8>>();
+        let tile_b = atlas
+            .get_or_insert_with(key_b.clone(), &mut || {
+                Ok(Some((tile_size, Cow::Owned(pixels_b.clone()))))
+            })
+            .expect("inserting replacement tile")
+            .expect("retrieving replacement tile");
+        let tile_c = insert_tile(&atlas, key_c.clone(), tile_size);
+        assert_eq!(tile_b.texture_id, tile_a.texture_id);
+        assert_eq!(tile_c.texture_id, tile_a.texture_id);
+        gpu_reads.finish(in_flight);
+        atlas.reclaim_finished_tiles();
+        assert!(atlas.contains(&key_b));
+        assert!(atlas.contains(&key_c));
+        let texture = atlas
+            .metal_texture(tile_b.texture_id)
+            .expect("the replacement texture survives reclaiming");
+        {
+            let state = atlas.0.lock();
+            assert_eq!(
+                state
+                    .backend
+                    .texture(tile_b.texture_id)
+                    .expect("the replacement texture remains allocated")
+                    .live_atlas_keys,
+                2
+            );
+        }
+        let mut actual = vec![0u8; pixels_b.len()];
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::from(actual.as_mut_slice()).cast(),
+                64 * 4,
+                MTLRegion {
+                    origin: MTLOrigin {
+                        x: tile_b.bounds.origin.x.0 as usize,
+                        y: tile_b.bounds.origin.y.0 as usize,
+                        z: 0,
+                    },
+                    size: MTLSize {
+                        width: 64,
+                        height: 64,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        assert_eq!(actual, pixels_b);
+    }
+
+    #[test]
+    fn evict_all_keeps_textures_alive_until_reads_finish() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let key = make_image_key(1, 0);
+        insert_tile(&atlas, key.clone(), small);
+        let gpu_reads = atlas.gpu_reads();
+        let in_flight = gpu_reads.begin();
+        atlas.evict_all();
+        assert!(!atlas.contains(&key));
+        assert_eq!(atlas.0.lock().backend.retired_textures.len(), 1);
+        gpu_reads.finish(in_flight);
+        atlas.reclaim_finished_tiles();
+        assert_eq!(atlas.0.lock().backend.retired_textures.len(), 0);
+        let replacement = insert_tile(&atlas, key, small);
+        assert!(atlas.metal_texture(replacement.texture_id).is_some());
+    }
+
+    #[test]
     fn test_remove_nonexistent_key_is_noop() {
         let Some(atlas) = create_atlas() else {
             return;
@@ -1100,6 +1525,21 @@ mod tests {
             .expect("an eight-bit tile");
         let texture = atlas.metal_texture(tile.texture_id).expect("a texture");
         assert_eq!(texture.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+    }
+
+    fn budgeted_atlas() -> Option<(MetalAtlas, u64, Size<DevicePixels>)> {
+        let atlas = create_atlas()?;
+        let texture_bytes = 512u64 * 512 * 4;
+        {
+            let mut state = atlas.0.lock();
+            state.backend.max_live_bytes = texture_bytes * 2;
+            state.backend.target_live_bytes = texture_bytes;
+        }
+        let tile_size = Size {
+            width: DevicePixels(350),
+            height: DevicePixels(350),
+        };
+        Some((atlas, texture_bytes, tile_size))
     }
 
     fn create_atlas() -> Option<MetalAtlas> {

@@ -46,20 +46,10 @@ pub struct ComingSoonEntry {
     pub experiment: String,
 }
 
-pub const SWITCHES_ENV: &str = "ARDIA_SWITCHES";
+pub const SWITCHES_ENV: &str = ardia_engine::launch::SWITCHES_ENV;
 
 pub fn switch_value(text: &str, name: &str) -> Option<bool> {
-    text.split(',').find_map(|piece| {
-        let (key, value) = piece.split_once('=')?;
-        if key.trim() != name {
-            return None;
-        }
-        match value.trim() {
-            "on" | "1" | "true" => Some(true),
-            "off" | "0" | "false" => Some(false),
-            _ => None,
-        }
-    })
+    ardia_engine::launch::switch_value(text, name)
 }
 
 pub fn experiment_on(name: &str) -> bool {

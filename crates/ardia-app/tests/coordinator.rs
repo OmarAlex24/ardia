@@ -1183,6 +1183,51 @@ fn favicons_become_icon_themes() {
 }
 
 #[test]
+fn returning_to_a_remote_favicon_restores_its_theme_after_an_inline_icon() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://icons.example");
+    let engine_tab = h.live(&tab);
+    let remote = "https://icons.example/remote.png";
+    h.engine
+        .set_icon(remote, png(16, 16, |_, _| [220, 20, 20, 255]));
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: engine_tab,
+        url: Some(remote.into()),
+    });
+    h.pump();
+    assert!(matches!(
+        h.app.icon_theme_for(tab.clone()),
+        Some(IconTheme::Template { .. })
+    ));
+    let colorful = data_url(&png(32, 32, |x, _| {
+        if x < 16 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    }));
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: engine_tab,
+        url: Some(colorful),
+    });
+    h.pump();
+    assert!(matches!(
+        h.app.icon_theme_for(tab.clone()),
+        Some(IconTheme::Blur { .. })
+    ));
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: engine_tab,
+        url: Some(remote.into()),
+    });
+    h.pump();
+    assert!(matches!(
+        h.app.icon_theme_for(tab),
+        Some(IconTheme::Template { .. })
+    ));
+}
+
+#[test]
 fn a_download_the_engine_reports_by_profile_folder_shows_in_the_window() {
     let h = Harness::new();
     let window = h.window();
@@ -2807,6 +2852,35 @@ fn a_page_never_borrows_the_previous_pages_icon_in_history() {
         Some(icon.as_str())
     );
     assert_eq!(history.get("https://plain.example/").unwrap().favicon, None);
+}
+
+#[test]
+fn a_large_inline_favicon_stays_on_the_live_tab_but_out_of_history() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://large-icon.example/");
+    let engine_tab = h.live(&tab);
+    let large = format!("data:image/png;base64,{}", "A".repeat(8 * 1024));
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: engine_tab,
+        url: Some(large.clone()),
+    });
+    h.pump();
+    assert_eq!(
+        h.state().tab(tab.as_str()).unwrap().favicon.as_deref(),
+        Some(large.as_str())
+    );
+    h.engine.emit(EngineEvent::TitleChanged {
+        tab: engine_tab,
+        title: "Large icon".into(),
+    });
+    h.pump();
+    let state = h.state();
+    let history = state.history_of(&ProfileId::default_profile()).unwrap();
+    assert_eq!(
+        history.get("https://large-icon.example/").unwrap().favicon,
+        None
+    );
 }
 
 #[test]

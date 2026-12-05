@@ -13,6 +13,7 @@ use crate::coordinator::AppCoordinator;
 
 pub const KEEP: usize = 40;
 pub const DECODED_KEEP: usize = 12;
+pub const MAX_KEPT_PICTURE_BYTES: usize = 8 * 1024 * 1024;
 pub const PICTURE_SCALE: f64 = 0.25;
 pub const PICTURE_QUALITY: u8 = 70;
 pub const PICTURE_MAX_WIDTH: u32 = 480;
@@ -90,6 +91,7 @@ impl TabPictures {
                 None => break,
             }
         }
+        self.keep_encoded_within_bounds();
         capture
     }
 
@@ -178,6 +180,34 @@ impl TabPictures {
                 self.retired.push(shown.image);
             }
             if kept.bytes.is_none() {
+                self.pictures.remove(&tab);
+            }
+        }
+    }
+
+    fn encoded_bytes(&self) -> usize {
+        self.pictures
+            .values()
+            .filter_map(|kept| kept.bytes.as_ref().map(|bytes| bytes.len()))
+            .sum()
+    }
+
+    fn keep_encoded_within_bounds(&mut self) {
+        while self.encoded_bytes() > MAX_KEPT_PICTURE_BYTES {
+            let oldest = self
+                .pictures
+                .iter()
+                .filter(|(_, kept)| kept.bytes.is_some())
+                .min_by_key(|(_, kept)| kept.capture)
+                .map(|(tab, _)| tab.clone());
+            let Some(tab) = oldest else {
+                break;
+            };
+            let empty = self.pictures.get_mut(&tab).is_some_and(|kept| {
+                kept.bytes = None;
+                kept.shown.is_none()
+            });
+            if empty {
                 self.pictures.remove(&tab);
             }
         }
@@ -782,6 +812,18 @@ mod tests {
             }
         }
         assert_eq!(pictures.take_retired().len(), 1, "the oldest is evicted");
+    }
+
+    #[test]
+    fn encoded_captures_share_a_byte_budget() {
+        let mut pictures = TabPictures::default();
+        let chunk = MAX_KEPT_PICTURE_BYTES / 3 + 1;
+        for n in 0..4 {
+            pictures.keep_bytes(TabId::new(format!("t{n}")), vec![n as u8; chunk]);
+        }
+        assert!(pictures.encoded_bytes() <= MAX_KEPT_PICTURE_BYTES);
+        assert!(pictures.len() < 4, "the oldest encoded copies spill out");
+        assert!(has_bytes(&mut pictures, &TabId::new("t3")));
     }
 
     #[test]
