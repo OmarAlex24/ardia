@@ -301,13 +301,25 @@ mod linux {
     }
 
     fn children_of(pid: i32) -> Option<Vec<i32>> {
-        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
-        Some(
-            children
+        let mut seen = HashSet::new();
+        let mut children = Vec::new();
+        for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+            .ok()?
+            .flatten()
+        {
+            let Ok(task_children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for child in task_children
                 .split_whitespace()
                 .filter_map(|pid| pid.parse().ok())
-                .collect(),
-        )
+            {
+                if seen.insert(child) {
+                    children.push(child);
+                }
+            }
+        }
+        Some(children)
     }
 
     pub fn memory_sample() -> Option<Vec<MemoryReading>> {
