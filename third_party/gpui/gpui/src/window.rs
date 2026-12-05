@@ -1218,6 +1218,7 @@ pub(crate) struct Frame {
     pub(crate) tab_stops: TabStopMap,
     pub(crate) viewport_size: Size<Pixels>,
     pub(crate) generation: u64,
+    pub(crate) atlas_evictions: u64,
 }
 
 /// For each element being prepainted, from the outermost, the first hitbox
@@ -1455,6 +1456,7 @@ impl Frame {
             tab_stops: TabStopMap::default(),
             viewport_size: Size::default(),
             generation: 0,
+            atlas_evictions: 0,
         }
     }
 
@@ -3928,6 +3930,10 @@ impl Window {
             scale.is_finite() && scale > 0. && scale <= 1.,
             "render_to_image scale must be in (0, 1], got {scale}"
         );
+        anyhow::ensure!(
+            self.sprite_atlas_eviction_generation() == self.rendered_frame.atlas_evictions,
+            "render_to_image scene predates a sprite atlas eviction"
+        );
         self.platform_window
             .render_to_image(&self.rendered_frame.scene, scale)
     }
@@ -3937,6 +3943,10 @@ impl Window {
         anyhow::ensure!(
             scale.is_finite() && scale > 0. && scale <= 1.,
             "render_to_float_image scale must be in (0, 1], got {scale}"
+        );
+        anyhow::ensure!(
+            self.sprite_atlas_eviction_generation() == self.rendered_frame.atlas_evictions,
+            "render_to_float_image scene predates a sprite atlas eviction"
         );
         self.platform_window
             .render_to_float_image(&self.rendered_frame.scene, scale)
@@ -4584,6 +4594,8 @@ impl Window {
             crate::view::NEVER_DRAWN => crate::view::NEVER_DRAWN + 1,
             generation => generation,
         };
+        self.sprite_atlas.trim_to_budget();
+        self.next_frame.atlas_evictions = self.sprite_atlas_eviction_generation();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -5700,6 +5712,10 @@ impl Window {
 
     pub(crate) fn is_view_caching_disabled(&self) -> bool {
         self.view_cache_disabled > 0
+    }
+
+    pub(crate) fn sprite_atlas_eviction_generation(&self) -> u64 {
+        self.sprite_atlas.eviction_generation()
     }
 
     #[allow(missing_docs)]

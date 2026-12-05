@@ -246,6 +246,48 @@ fn the_cache_hit_reports_whether_the_view_reused_its_cache(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn atlas_eviction_invalidates_cached_views(cx: &mut TestAppContext) {
+    let (window, counters) = open_list(cx, 2, px(500.), |_| {});
+    let first = window
+        .update(cx, |list, _, _| list.rows[0].entity_id())
+        .unwrap();
+    let hit = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, _| window.view_cache_hit(first))
+            .unwrap()
+    };
+
+    update_list(window, cx, |_| {});
+    assert!(hit(cx));
+
+    cx.update_window(window.into(), |_, window, _| {
+        let key = crate::AtlasKey::Image(crate::RenderImageParams {
+            image_id: crate::ImageId(1_000_001),
+            frame_index: 0,
+            half_float: false,
+        });
+        let atlas = window.platform_window.sprite_atlas();
+        atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((
+                    size(crate::DevicePixels(1), crate::DevicePixels(1)),
+                    std::borrow::Cow::Owned(vec![0, 0, 0, 255]),
+                )))
+            })
+            .expect("insert atlas tile");
+        atlas.remove(&key);
+    })
+    .unwrap();
+
+    update_list(window, cx, |_| {});
+    assert!(!hit(cx));
+    assert_eq!(renders(&counters), [2, 2]);
+
+    update_list(window, cx, |_| {});
+    assert!(hit(cx));
+}
+
+#[gpui::test]
 fn notifying_a_view_while_drawing_it_waits_for_another_frame(cx: &mut TestAppContext) {
     let (window, counters) = open_list(cx, 2, px(500.), |_| {});
     update_list(window, cx, |list| list.notify_first = true);

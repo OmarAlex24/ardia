@@ -113,9 +113,7 @@ impl Tx<'_> {
         urls: Vec<String>,
     ) -> Result<(), ActionError> {
         let history = self.history_mut(&profile);
-        for url in &urls {
-            history.remove(url);
-        }
+        history.remove_many(urls.iter().map(String::as_str));
         self.edit_typed_redirects(&profile, |list, engine| list.remove_urls(engine, &urls));
         Ok(())
     }

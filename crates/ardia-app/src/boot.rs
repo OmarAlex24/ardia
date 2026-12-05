@@ -1212,6 +1212,7 @@ mod launch_session_counts {
             background: true,
             allow_audio: false,
             allow_occlusion: false,
+            memory_tuning: true,
             remote_debugging_port: None,
             open_urls: Vec::new(),
             switches: Vec::new(),

@@ -165,11 +165,13 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     lock.last_present_deferred = false;
     lock.renderer.set_display_link_attached(true);
     lock.renderer.set_frame_drawable(Some(drawable));
+    let force_render = lock.take_force_render_after_unpark();
     drop(lock);
     frame_drawable::in_transaction(|| {
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
+            force_render,
             ..Default::default()
         })
     });

@@ -40,6 +40,9 @@ another. Disclosed in Settings › What's Sent (“Even with sharing off”) and
 `platform/launchConfig.ts`, and the engine's browser process gets it as `--ardia-switches`. A test instance has no
 updater, so it never fetches.
 
+`memoryTuning` is launch-only rather than a registry switch: `memoryTuning=off` (or `0`, case-insensitive) compares
+Chromium's previous memory baseline, and the GPUI app reads it once while building the engine command line.
+
 ## The switches (see `SWITCHES` for owners and dates)
 
 | Switch | Off means | Live |

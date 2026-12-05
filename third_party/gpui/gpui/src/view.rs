@@ -338,6 +338,7 @@ struct ViewElementCacheKey {
     rem_size: Pixels,
     opacity: f32,
     paint_effects: PaintEffects,
+    atlas_evictions: u64,
 }
 
 type PaintEffects = (
@@ -560,6 +561,7 @@ fn prepaint_view(
             let opacity = window.element_opacity();
             let paint_effects = window.next_frame.scene.paint_effects();
             let rem_size = window.current_rem_size();
+            let atlas_evictions = window.sprite_atlas_eviction_generation();
 
             // Opacity is compared by bits so that a NaN opacity still matches itself
             // and the view keeps using its cache.
@@ -578,6 +580,7 @@ fn prepaint_view(
                 && element_state.cache_key.text_style == text_style
                 && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                 && element_state.cache_key.paint_effects == paint_effects
+                && element_state.cache_key.atlas_evictions == atlas_evictions
                 && (element_state.cache_key.rem_size == rem_size
                     || !(element_state.rem_dependent
                         || window.deferred_draws_use_rems(PrepaintStateIndex::deferred_draws(
@@ -638,6 +641,7 @@ fn prepaint_view(
                         opacity,
                         paint_effects,
                         rem_size,
+                        atlas_evictions,
                     },
                     rem_dependent,
                     stale: caching_disabled,

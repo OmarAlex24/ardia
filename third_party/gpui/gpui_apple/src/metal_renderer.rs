@@ -908,6 +908,13 @@ impl MetalRenderer {
         }
     }
 
+    pub fn release_intermediate_textures(&mut self) {
+        self.depth_texture = None;
+        self.group_depth_textures.clear();
+        self.group_textures.clear();
+        self.group_masks.clear();
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         self.opaque = !transparent;
         if let Some(layer) = &self.layer {

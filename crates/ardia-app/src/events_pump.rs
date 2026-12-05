@@ -2313,18 +2313,20 @@ impl AppCoordinator {
         if already {
             return;
         }
-        self.bridge
-            .lock()
-            .icon_urls
-            .insert(state_tab.clone(), url.clone());
         if let Some(bytes) = favicons::data_url_bytes(&url) {
+            self.bridge.lock().icon_urls.remove(&state_tab);
             self.set_icon_theme(&state_tab, Some(favicons::theme_for_bytes(&bytes)));
             return;
         }
         if !favicons::is_remote(&url) {
+            self.bridge.lock().icon_urls.remove(&state_tab);
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
         }
+        self.bridge
+            .lock()
+            .icon_urls
+            .insert(state_tab.clone(), url.clone());
         if let Some(theme) = self.cached_icon_theme(&url) {
             self.set_icon_theme(&state_tab, Some(theme));
             return;

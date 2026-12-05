@@ -2029,6 +2029,7 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+    fn trim_to_budget(&self) {}
 
     #[allow(missing_docs)]
     fn accepts_half_float_images(&self) -> bool {
@@ -2069,15 +2070,22 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
+    use_clock: u64,
     evictions: u64,
     pub backend: Backend,
+}
+
+struct AtlasEntry {
+    tile: AtlasTile,
+    last_used: u64,
 }
 
 impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            use_clock: 0,
             evictions: 0,
             backend,
         }
@@ -2107,29 +2115,65 @@ impl<Backend: Default> Default for AtlasState<Backend> {
 }
 
 impl<Backend: AtlasBackend> AtlasState<Backend> {
+    pub fn evict_least_recently_used_while(
+        &mut self,
+        mut should_evict: impl FnMut(&Backend, &AtlasKey, AtlasTile) -> bool,
+    ) {
+        let mut entries = self
+            .tiles_by_key
+            .iter()
+            .map(|(key, entry)| (entry.last_used, key.clone(), entry.tile))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(last_used, _, _)| *last_used);
+        let mut evicted = false;
+        for (_, key, tile) in entries {
+            let still_present = self
+                .tiles_by_key
+                .get(&key)
+                .is_some_and(|entry| entry.tile == tile);
+            if !still_present || !should_evict(&self.backend, &key, tile) {
+                break;
+            }
+            self.tiles_by_key.remove(&key);
+            evicted = true;
+            self.backend.remove(tile);
+        }
+        if evicted {
+            self.evictions = self.evictions.wrapping_add(1);
+        }
+    }
+
     pub fn get_or_insert_with<'a>(
         &mut self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         match self.tiles_by_key.entry(key) {
-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
+            Entry::Occupied(mut entry) => {
+                self.use_clock = self.use_clock.wrapping_add(1);
+                entry.get_mut().last_used = self.use_clock;
+                Ok(Some(entry.get().tile))
+            }
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
                 let Some((size, bytes)) = build()? else {
                     return Ok(None);
                 };
                 let tile = self.backend.insert_for_key(entry.key(), size, &bytes)?;
-                entry.insert(tile);
+                self.use_clock = self.use_clock.wrapping_add(1);
+                entry.insert(AtlasEntry {
+                    tile,
+                    last_used: self.use_clock,
+                });
                 Ok(Some(tile))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
+        if let Some(entry) = self.tiles_by_key.remove(key) {
             self.evictions = self.evictions.wrapping_add(1);
-            self.backend.remove(tile);
+            self.backend.remove(entry.tile);
         }
     }
 }
